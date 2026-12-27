@@ -1,3 +1,8 @@
+# Note on po/zh_Hans directory naming:
+# OpenWrt 23.05 / 24.10 / 25.x feeds/luci/luci.mk standardizes Simplified Chinese source PO files
+# under BCP 47 script tag po/zh_Hans/ (LUCI_LANG.zh_Hans) and maps it automatically at build time
+# to package luci-i18n-dashboard-zh-cn (/usr/lib/lua/luci/i18n/dashboard.zh-cn.lmo).
+# Keep po/zh_Hans/ as-is so SDK builds continue generating luci-i18n-dashboard-zh-cn.{ipk,apk}.
 msgid ""
 msgstr ""
 "Content-Type: text/plain; charset=UTF-8\n"
@@ -179,3 +184,19 @@ msgstr "分"
 
 msgid "Realtime Domains"
 msgstr "实时域名"
+
+
+msgid "Card Display"
+msgstr "卡片显示"
+
+msgid "Reset Default Layout"
+msgstr "恢复默认布局"
+
+msgid "Device Alias"
+msgstr "设备别名"
+
+msgid "Rate Unavailable"
+msgstr "单设备速率不可用"
+
+msgid "OAF Degraded Mode"
+msgstr "OAF 降级模式"

@@ -1,15 +1,45 @@
 <%+header%>
-<link rel="stylesheet" href="/luci-static/dashboard/dashboard.css">
+<%
+    local _dash_token = csrf_token or token or (luci and luci.dispatcher and luci.dispatcher.context and luci.dispatcher.context.authtoken) or ""
+    local _dash_ver = asset_version or "0.3.0"
+%>
+<link rel="stylesheet" href="/luci-static/dashboard/dashboard.css?v=<%=pcdata(_dash_ver)%>">
 
-<div class="dash-tailwind-scope bg-[#f4f6f8] font-sans text-gray-800 min-h-screen -mx-4 -mt-4 p-4">
-    <main class="max-w-[1400px] mx-auto p-2 mt-2 flex flex-col gap-6">
+<div id="dashboard-app" data-csrf-token="<%=pcdata(_dash_token)%>" data-echarts-src="/luci-static/dashboard/echarts.min.js?v=<%=pcdata(_dash_ver)%>" class="dash-tailwind-scope bg-[#f4f6f8] font-sans text-gray-800 min-h-screen -mx-4 -mt-4 p-4">
+    <main class="max-w-[1400px] mx-auto p-2 mt-2 flex flex-col gap-4">
 
-        <!-- 顶部核心数据概览 -->
-        <div class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 lg:gap-6 flex-none">
+        <!-- 顶部工具栏：降级状态提示 + 卡片显隐配置 + 恢复默认布局 -->
+        <div class="dash-toolbar bg-white rounded-xl shadow-sm border border-gray-100 px-4 py-3">
+            <div class="flex flex-wrap items-center gap-2">
+                <span id="oaf-degraded-banner" class="dash-badge dash-badge-amber hidden"></span>
+                <span id="config-status-msg" class="text-xs text-blue-600 font-medium hidden"></span>
+            </div>
+            <div class="flex items-center gap-2">
+                <button type="button" id="btn-toggle-card-panel" class="dash-btn">
+                    <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i>
+                    <span>卡片显示</span>
+                </button>
+                <button type="button" id="btn-reset-layout" class="dash-btn" title="恢复所有卡片默认显示状态">
+                    <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+                    <span>恢复默认布局</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- 卡片显隐切换面板（持久化至 /etc/config/dashboard） -->
+        <div id="card-visibility-panel" class="bg-white rounded-xl shadow-sm border border-gray-100 px-4 py-3 hidden">
+            <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+                <span class="text-xs font-medium text-gray-600">点击切换仪表盘卡片显示/隐藏（自动保存至 /etc/config/dashboard）：</span>
+            </div>
+            <div id="card-visibility-chips" class="flex flex-wrap gap-2"></div>
+        </div>
+
+        <!-- 顶部核心数据概览 (card: summary) -->
+        <div data-card-id="summary" class="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-5 gap-4 lg:gap-6 flex-none">
             <div class="bg-white rounded-xl shadow-sm border border-gray-100 p-4 flex flex-col justify-center transition-all hover:shadow-md">
                 <div class="flex justify-between items-center mb-2">
                     <span class="text-sm font-medium text-gray-500">网络状态</span>
-                    <i data-lucide="check-circle-2" class="w-4 h-4 text-green-500"></i>
+                    <i data-lucide="check-circle-2" id="internet-status-icon" class="w-4 h-4 text-green-500"></i>
                 </div>
                 <div class="flex items-end gap-2">
                     <span class="text-xl font-bold text-gray-800" id="internet-status-text">检查中</span>
@@ -58,8 +88,8 @@
         </div>
 
         <!-- 第一排：网络接口状态 + 实时流量 -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-none">
-            <div class="lg:col-span-4 bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden flex flex-col h-full min-h-[220px]">
+        <div id="dash-row-1" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-none">
+            <div data-card-id="network" class="lg:col-span-4 bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden flex flex-col h-full min-h-[220px]">
                 <div class="px-5 py-4 border-b border-gray-50 flex items-center space-x-2 flex-none">
                     <i data-lucide="globe" class="text-blue-500 w-[18px] h-[18px]"></i>
                     <h2 class="font-medium text-gray-700 m-0">网络接口状态</h2>
@@ -93,68 +123,70 @@
                 </div>
             </div>
 
-            <div class="lg:col-span-8 bg-white rounded-xl shadow-sm border border-gray-100 p-5 relative overflow-hidden flex flex-col h-full min-h-[300px]">
+            <div data-card-id="traffic" class="lg:col-span-8 bg-white rounded-xl shadow-sm border border-gray-100 p-5 relative overflow-hidden flex flex-col h-full min-h-[300px]">
                 <div class="flex items-center justify-between mb-3 flex-none">
                     <div class="flex items-center space-x-2">
                         <i data-lucide="activity" class="text-blue-500 w-[18px] h-[18px]"></i>
                         <h2 class="font-medium text-gray-700 m-0">实时网络流量</h2>
                     </div>
-                    <div class="flex items-center space-x-3">
-                        <div class="flex items-center space-x-1.5 text-[10px] text-gray-500">
-                            <div class="w-2 h-2 rounded-full bg-[#20c7f7]"></div><span>下载</span>
+                    <div class="flex items-center space-x-4">
+                        <div class="flex items-center space-x-2 text-[10px] text-gray-500">
+                            <div class="w-2 h-2 rounded-full" style="background-color:#20c7f7"></div><span>下载</span>
                         </div>
-                        <div class="flex items-center space-x-1.5 text-[10px] text-gray-500">
-                            <div class="w-2 h-2 rounded-full bg-[#553afe]"></div><span>上传</span>
+                        <div class="flex items-center space-x-2 text-[10px] text-gray-500">
+                            <div class="w-2 h-2 rounded-full" style="background-color:#553afe"></div><span>上传</span>
                         </div>
                     </div>
                 </div>
-                <!-- 实时速度大字显示（参照 luci-app-quickstart 的 NetworkFlow 风格） -->
                 <div class="grid grid-cols-2 gap-3 mb-3 flex-none">
                     <div class="bg-gray-50 rounded-lg px-4 py-3 border border-gray-100">
-                        <div class="text-[11px] text-gray-500 mb-1 flex items-center"><span class="w-2 h-2 rounded-full bg-[#20c7f7] mr-1.5"></span>下载速度</div>
+                        <div class="text-[11px] text-gray-500 mb-1 flex items-center"><span class="w-2 h-2 rounded-full mr-2" style="background-color:#20c7f7"></span>下载速度</div>
                         <div id="total-down" class="text-xl font-bold font-mono" style="color:#1596fd">0 B/s</div>
                     </div>
                     <div class="bg-gray-50 rounded-lg px-4 py-3 border border-gray-100">
-                        <div class="text-[11px] text-gray-500 mb-1 flex items-center"><span class="w-2 h-2 rounded-full bg-[#553afe] mr-1.5"></span>上传速度</div>
+                        <div class="text-[11px] text-gray-500 mb-1 flex items-center"><span class="w-2 h-2 rounded-full mr-2" style="background-color:#553afe"></span>上传速度</div>
                         <div id="total-up" class="text-xl font-bold font-mono" style="color:#00a63e">0 B/s</div>
                     </div>
                 </div>
-                <div class="w-full flex-1" id="traffic-line-chart"></div>
+                <div class="w-full flex-1 min-h-[160px]" id="traffic-line-chart"></div>
             </div>
         </div>
 
         <!-- 第二排：应用分布 + 活跃应用 + 热门域名 -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-none">
-            
-            <!-- 应用分布环形图 -->
-            <div class="lg:col-span-4 bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
-                <div class="px-5 py-4 border-b border-gray-50 flex items-center space-x-2 flex-none">
-                    <i data-lucide="pie-chart" class="text-orange-500 w-[18px] h-[18px]"></i>
-                    <h2 class="font-medium text-gray-700 m-0">应用分布</h2>
+        <div id="dash-row-2" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-none">
+
+            <!-- 应用分布环形图 (card: app-dist) -->
+            <div data-card-id="app-dist" class="lg:col-span-4 bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
+                <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between flex-none">
+                    <div class="flex items-center space-x-2">
+                        <i data-lucide="pie-chart" class="text-orange-500 w-[18px] h-[18px]"></i>
+                        <h2 class="font-medium text-gray-700 m-0">应用分布</h2>
+                    </div>
+                    <span id="app-dist-badge" class="dash-badge dash-badge-gray hidden"></span>
                 </div>
                 <div class="p-4 flex-1 w-full flex items-center justify-center relative">
                     <div id="app-dist-chart" class="w-full h-full absolute inset-0"></div>
+                    <div id="app-dist-empty" class="text-xs text-gray-400 text-center px-4 hidden"></div>
                 </div>
             </div>
 
             <!-- 活跃应用 & 热门域名 -->
-            <div class="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-6">
-                 <!-- 活跃应用 -->
-                 <div class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
+            <div id="dash-row-2-right" class="lg:col-span-8 grid grid-cols-1 md:grid-cols-2 gap-6">
+                 <!-- 活跃应用 (card: active-apps) -->
+                 <div data-card-id="active-apps" class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
                     <div class="px-5 py-4 border-b border-gray-50 flex items-center mb-0 space-x-2 flex-none justify-between">
                         <div class="flex items-center space-x-2">
                             <i data-lucide="layout-grid" class="text-pink-500 w-[18px] h-[18px]"></i>
                             <h2 class="font-medium text-gray-700 m-0">活跃应用</h2>
                         </div>
-                        <span class="text-xs text-blue-400 ml-1 font-medium" id="app-count">0</span>
+                        <span class="text-xs text-blue-500 ml-1 font-medium" id="app-count">0</span>
                     </div>
-                    <div class="p-6 flex-1 flex content-start flex-wrap gap-6" id="active-apps-container">
-                        <!-- 活跃应用图标通过 JS 生成 -->
-                    </div>
+                    <div id="active-apps-degraded" class="dash-subnote hidden"></div>
+                    <div class="p-6 flex-1 flex content-start flex-wrap gap-6" id="active-apps-container"></div>
                  </div>
 
-                 <!-- 热门域名 -->
-                 <div class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
+                 <!-- 热门域名 (card: top-domains) -->
+                 <div data-card-id="top-domains" class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col min-h-[280px]">
                     <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between mb-0 space-x-2 flex-none">
                         <div class="flex items-center space-x-2">
                             <i data-lucide="bar-chart-2" class="text-indigo-500 w-[18px] h-[18px]"></i>
@@ -162,18 +194,17 @@
                         </div>
                         <span class="text-[10px] text-gray-400" id="domain-source">-</span>
                     </div>
-                    <div class="p-4 flex-1 overflow-y-auto space-y-3" id="top-domains-list">
-                        <!-- 热门域名进度条通过 JS 生成 -->
-                    </div>
+                    <div id="top-domains-degraded" class="dash-subnote hidden"></div>
+                    <div class="p-4 flex-1 overflow-y-auto space-y-3" id="top-domains-list"></div>
                  </div>
             </div>
         </div>
 
         <!-- 第三排：系统信息 + 在线设备 + 实时域名 -->
-        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-1 min-h-0 mb-6">
-            
-            <!-- 左侧：充当高度标尺 -->
-            <div class="lg:col-span-4 flex flex-col gap-6 h-full">
+        <div id="dash-row-3" class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch flex-1 min-h-0 mb-6">
+
+            <!-- 系统信息与快捷入口 (card: system) -->
+            <div id="dash-row-3-left" data-card-id="system" class="lg:col-span-4 flex flex-col gap-6 h-full">
                 <div class="bg-white rounded-xl shadow-sm border border-gray-100 overflow-hidden flex-1 flex flex-col min-h-[320px]">
                     <div class="px-5 py-4 border-b border-gray-50 flex items-center space-x-2 flex-none mb-0">
                         <i data-lucide="cpu" class="text-purple-500 w-[18px] h-[18px]"></i>
@@ -195,8 +226,9 @@
                                     <div id="cpu-bar" class="bg-purple-500 h-1.5 rounded-full transition-all duration-500 w-0"></div>
                                 </div>
                             </div>
-                            
-                            <div class="mb-4">
+
+                            <!-- 无热传感器时自动隐藏 -->
+                            <div id="cpu-temp-row" class="mb-4 hidden">
                                 <div class="flex justify-between text-[11px] text-gray-500 mb-1.5">
                                     <span>CPU 温度</span>
                                     <span id="cpu-temp" class="font-medium text-orange-500">-</span>
@@ -242,47 +274,59 @@
             </div>
 
             <!-- 右侧：在线设备与实时域名 -->
-            <div class="lg:col-span-8 relative min-h-[400px] lg:min-h-0">
-                <div class="lg:absolute lg:inset-0 w-full h-full grid grid-cols-1 lg:grid-cols-2 gap-6">
-                    
-                    <!-- 在线设备 -->
-                    <div class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col h-[400px] lg:h-full min-h-0">
-                        <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between flex-none mb-0">
-                            <div class="flex items-center space-x-2">
-                                <i data-lucide="users" class="w-[18px] h-[18px] text-blue-500"></i>
-                                <h2 class="font-medium text-gray-700 m-0">在线设备 <span id="active-device-count" class="text-xs text-blue-400 ml-1">0</span></h2>
-                            </div>
+            <div id="dash-row-3-right" class="lg:col-span-8 grid grid-cols-1 lg:grid-cols-2 gap-6 min-h-[400px]">
+
+                <!-- 在线设备 (card: devices) -->
+                <div data-card-id="devices" class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col h-[420px] min-h-0">
+                    <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between flex-none mb-0">
+                        <div class="flex items-center space-x-2">
+                            <i data-lucide="users" class="w-[18px] h-[18px] text-blue-500"></i>
+                            <h2 class="font-medium text-gray-700 m-0">在线设备 <span id="active-device-count" class="text-xs text-blue-500 ml-1">0</span></h2>
                         </div>
-                        <div class="p-2 flex-1 overflow-y-auto min-h-0" id="devices-list">
-                            <!-- 列表将在此生成 -->
+                        <span id="device-rate-badge" class="dash-badge dash-badge-gray">-</span>
+                    </div>
+                    <!-- 设备别名内联编辑栏（写入 /etc/config/dashboard） -->
+                    <div id="device-alias-editor" class="px-3 pt-2 hidden">
+                        <div class="dash-alias-box">
+                            <div class="flex items-center justify-between mb-1.5">
+                                <span class="text-[11px] font-medium text-gray-700">设置设备别名 <span id="alias-editor-mac" class="font-mono text-gray-400"></span></span>
+                                <button type="button" id="btn-alias-cancel" class="dash-icon-btn" title="关闭">
+                                    <i data-lucide="x" class="w-3.5 h-3.5"></i>
+                                </button>
+                            </div>
+                            <div class="flex items-center gap-2">
+                                <input type="text" id="alias-editor-input" class="dash-input" maxlength="64" placeholder="输入自定义设备名称（留空清除别名）">
+                                <button type="button" id="btn-alias-save" class="dash-btn dash-btn-primary shrink-0">保存</button>
+                                <button type="button" id="btn-alias-clear" class="dash-btn shrink-0">清除</button>
+                            </div>
                         </div>
                     </div>
-
-                    <!-- 实时域名 -->
-                    <div class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col h-[400px] lg:h-full min-h-0">
-                        <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between flex-none mb-0">
-                            <div class="flex items-center space-x-2">
-                                <i data-lucide="link" class="w-[18px] h-[18px] text-teal-500"></i>
-                                <h2 class="font-medium text-gray-700 m-0">实时域名</h2>
-                            </div>
-                            <div class="flex items-center">
-                                <span class="animate-pulse w-2 h-2 rounded-full bg-teal-500 mr-2"></span>
-                                <span class="text-[10px] text-gray-400" id="realtime-domain-source">实时追踪中</span>
-                            </div>
-                        </div>
-                        <div class="p-2 flex-1 overflow-y-auto min-h-0 relative space-y-1.5" id="recent-domains-list">
-                             <!-- 列表将在此生成 -->
-                        </div>
-                    </div>
-
+                    <div class="p-2 flex-1 overflow-y-auto min-h-0" id="devices-list"></div>
                 </div>
+
+                <!-- 实时域名 (card: realtime-domains) -->
+                <div data-card-id="realtime-domains" class="bg-white rounded-xl shadow-sm border border-gray-100 flex flex-col h-[420px] min-h-0">
+                    <div class="px-5 py-4 border-b border-gray-50 flex items-center justify-between flex-none mb-0">
+                        <div class="flex items-center space-x-2">
+                            <i data-lucide="link" class="w-[18px] h-[18px] text-teal-500"></i>
+                            <h2 class="font-medium text-gray-700 m-0">实时域名</h2>
+                        </div>
+                        <div class="flex items-center">
+                            <span class="animate-pulse w-2 h-2 rounded-full bg-teal-500 mr-2"></span>
+                            <span class="text-[10px] text-gray-400" id="realtime-domain-source">实时追踪中</span>
+                        </div>
+                    </div>
+                    <div id="realtime-domains-degraded" class="dash-subnote hidden"></div>
+                    <div class="p-2 flex-1 overflow-y-auto min-h-0 relative space-y-1.5" id="recent-domains-list"></div>
+                </div>
+
             </div>
         </div>
     </main>
 </div>
 
-<script src="/luci-static/dashboard/lucide.min.js?v=0.2.0"></script>
-<script src="/luci-static/dashboard/echarts.min.js?v=0.2.0"></script>
-<script src="/luci-static/dashboard/dashboard-data.js?v=0.2.0"></script>
-<script src="/luci-static/dashboard/dashboard.js?v=0.2.0"></script>
+<!-- echarts.min.js 改为由 dashboard.js 在图表卡片可见时动态异步按需加载，不阻塞首屏渲染 -->
+<script src="/luci-static/dashboard/lucide.min.js?v=<%=pcdata(_dash_ver)%>"></script>
+<script src="/luci-static/dashboard/dashboard-data.js?v=<%=pcdata(_dash_ver)%>"></script>
+<script src="/luci-static/dashboard/dashboard.js?v=<%=pcdata(_dash_ver)%>"></script>
 <%+footer%>

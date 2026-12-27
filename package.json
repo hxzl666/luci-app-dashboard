@@ -1,8 +1,9 @@
 {
   "name": "luci-app-dashboard",
-  "version": "0.0.9",
+  "version": "0.3.0",
   "description": "Production-ready LuCI Dashboard",
   "scripts": {
+    "test": "node --test test/dashboard-data.test.cjs",
     "build:css": "tailwindcss -i ./htdocs/luci-static/dashboard/input.css -o ./htdocs/luci-static/dashboard/dashboard.css --minify"
   },
   "devDependencies": {

@@ -5,6 +5,11 @@
 		"action": {
 			"type": "template",
 			"path": "dashboard/main"
+		},
+		"depends": {
+			"acl": [
+				"luci-app-dashboard"
+			]
 		}
 	}
 }

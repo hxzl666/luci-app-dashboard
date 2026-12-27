@@ -253,11 +253,279 @@
         };
     }
 
+    /* ------------------------------------------------------------------
+     * HTML 转义：所有拼进 innerHTML 的不可信字段（设备名/域名/app 名/IP/MAC）
+     * 必须经过 escapeHtml；属性值同样适用（转义了引号与反引号）。
+     * ------------------------------------------------------------------ */
+    const HTML_ESCAPES = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+        '`': '&#96;',
+        '=': '&#61;',
+        '/': '&#47;',
+    };
+
+    function escapeHtml(value) {
+        if (value === null || value === undefined) return '';
+        return String(value).replace(/[&<>"'`=\/]/g, (ch) => HTML_ESCAPES[ch]);
+    }
+
+    /* 只允许本地 OAF 图标目录下的 png，其它（javascript:、外链、带引号等）一律拒绝 */
+    const SAFE_ICON_RE = /^\/luci-static\/resources\/app_icons\/[A-Za-z0-9_-]{1,64}\.png$/;
+
+    function safeIconUrl(url) {
+        const value = String(url || '').trim();
+        return SAFE_ICON_RE.test(value) ? value : null;
+    }
+
+    function toSafeCount(value) {
+        const number = Number(value);
+        return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+    }
+
+    /* ------------------------------------------------------------------
+     * 设备三源合并：DHCP 租约 + ARP + WiFi assoclist，以 MAC 去重。
+     * 名称优先级：用户别名(UCI) > DHCP 主机名 > 空（前端回退显示 IP/MAC）
+     * 在线判定：ARP 完整表项(flags 0x2) 或 出现在 WiFi 关联列表。
+     * ------------------------------------------------------------------ */
+    const MAC_RE = /^([0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+
+    function normalizeMac(value) {
+        const raw = String(value || '').trim().toUpperCase().replace(/-/g, ':');
+        if (!MAC_RE.test(raw)) return '';
+        if (raw === '00:00:00:00:00:00' || raw === 'FF:FF:FF:FF:FF:FF') return '';
+        return raw;
+    }
+
+    function cleanHostname(value) {
+        const name = String(value || '').trim();
+        if (!name || name === '*') return '';
+        return name.slice(0, 64);
+    }
+
+    function isCompleteArpFlag(flags) {
+        const value = String(flags === undefined || flags === null ? '0x2' : flags).toLowerCase();
+        const parsed = parseInt(value, 16);
+        return Number.isFinite(parsed) && (parsed & 0x2) === 0x2;
+    }
+
+    function mergeDevices(sources, aliases) {
+        const src = sources || {};
+        const aliasMap = {};
+        Object.keys(aliases || {}).forEach((key) => {
+            const mac = normalizeMac(key);
+            const name = cleanHostname(aliases[key]);
+            if (mac && name) aliasMap[mac] = name;
+        });
+
+        const byMac = new Map();
+        function entry(mac) {
+            let dev = byMac.get(mac);
+            if (!dev) {
+                dev = {
+                    mac: mac,
+                    ip: '',
+                    ips: [],
+                    hostname: '',
+                    name: '',
+                    alias: '',
+                    active: false,
+                    wifi: null,
+                    sources: [],
+                };
+                byMac.set(mac, dev);
+            }
+            return dev;
+        }
+        function addSource(dev, name) {
+            if (dev.sources.indexOf(name) === -1) dev.sources.push(name);
+        }
+        function addIp(dev, ip, preferred) {
+            const value = String(ip || '').trim();
+            if (!value) return;
+            if (dev.ips.indexOf(value) === -1) dev.ips.push(value);
+            if (preferred || !dev.ip) dev.ip = value;
+        }
+
+        toArray(src.dhcp).forEach((lease) => {
+            if (!lease) return;
+            const mac = normalizeMac(lease.mac || lease.macaddr);
+            if (!mac) return;
+            const dev = entry(mac);
+            addSource(dev, 'dhcp');
+            addIp(dev, lease.ip || lease.ipaddr, false);
+            const host = cleanHostname(lease.hostname || lease.name);
+            if (host && !dev.hostname) dev.hostname = host;
+        });
+
+        toArray(src.arp).forEach((row) => {
+            if (!row) return;
+            const mac = normalizeMac(row.mac || row.hwaddr);
+            if (!mac) return;
+            const complete = isCompleteArpFlag(row.flags);
+            if (!complete) return;
+            const dev = entry(mac);
+            addSource(dev, 'arp');
+            /* ARP 反映当前在用 IP，优先于租约 IP */
+            addIp(dev, row.ip, true);
+            dev.active = true;
+        });
+
+        toArray(src.wifi).forEach((sta) => {
+            if (!sta) return;
+            const mac = normalizeMac(sta.mac);
+            if (!mac) return;
+            const dev = entry(mac);
+            addSource(dev, 'wifi');
+            dev.active = true;
+            const signal = Number(sta.signal);
+            const prevSignal = dev.wifi ? Number(dev.wifi.signal) : -Infinity;
+            if (!dev.wifi || (Number.isFinite(signal) && signal > prevSignal)) {
+                dev.wifi = {
+                    signal: Number.isFinite(signal) ? signal : null,
+                    ifname: String(sta.ifname || sta.device || ''),
+                };
+            }
+        });
+
+        const list = Array.from(byMac.values()).map((dev) => {
+            dev.alias = aliasMap[dev.mac] || '';
+            dev.name = dev.alias || dev.hostname || '';
+            return dev;
+        });
+
+        list.sort((a, b) => {
+            if (a.active !== b.active) return a.active ? -1 : 1;
+            const an = (a.name || a.ip || a.mac).toLowerCase();
+            const bn = (b.name || b.ip || b.mac).toLowerCase();
+            return an < bn ? -1 : (an > bn ? 1 : 0);
+        });
+
+        return list;
+    }
+
+    /* ------------------------------------------------------------------
+     * 单设备速率：后端只给累计计数器（nlbwmon 或 nft dashboard_acct），
+     * 前端按两次采样差值算速率。某设备计数器变小（nlbw 账期切换、nft 表重建、
+     * 设备掉线后元素过期重建）只失效该设备的基线，不影响其他设备。
+     * ------------------------------------------------------------------ */
+    function computeDeviceRates(sample, previousState, nowMs) {
+        const now = toPositiveNumber(nowMs);
+        const available = Boolean(sample && sample.available) && now > 0;
+        const source = available ? String(sample.source || '') : '';
+        const nextState = { source: source, byKey: {} };
+        const rates = {};
+
+        if (!available) {
+            return {
+                available: false,
+                source: '',
+                reason: (sample && sample.reason) || 'unavailable',
+                rates: rates,
+                nextState: nextState,
+            };
+        }
+
+        const prevByKey = previousState && previousState.source === source && previousState.byKey
+            ? previousState.byKey
+            : {};
+
+        toArray(sample.counters).forEach((counter) => {
+            if (!counter) return;
+            const key = normalizeMac(counter.mac) || String(counter.ip || counter.key || '').trim();
+            if (!key) return;
+            const rx = Number(counter.rx_bytes);
+            const tx = Number(counter.tx_bytes);
+            const handle = counter.handle !== undefined && counter.handle !== null ? String(counter.handle) : '';
+            if (!Number.isFinite(rx) || !Number.isFinite(tx) || rx < 0 || tx < 0) {
+                rates[key] = { rx_rate: 0, tx_rate: 0, valid: false, reason: 'bad-sample' };
+                return;
+            }
+
+            nextState.byKey[key] = { rx: rx, tx: tx, at: now, handle: handle };
+            const prev = prevByKey[key];
+            if (!prev) {
+                rates[key] = { rx_rate: 0, tx_rate: 0, valid: false, reason: 'baseline' };
+                return;
+            }
+            if ((prev.handle && handle && prev.handle !== handle) || rx < prev.rx || tx < prev.tx) {
+                rates[key] = { rx_rate: 0, tx_rate: 0, valid: false, reason: 'counter-reset' };
+                return;
+            }
+            const dt = (now - prev.at) / 1000;
+            if (!(dt > 0)) {
+                rates[key] = { rx_rate: 0, tx_rate: 0, valid: false, reason: 'no-interval' };
+                return;
+            }
+            rates[key] = {
+                rx_rate: (rx - prev.rx) / dt,
+                tx_rate: (tx - prev.tx) / dt,
+                valid: true,
+                reason: '',
+            };
+        });
+
+        return { available: true, source: source, reason: '', rates: rates, nextState: nextState };
+    }
+
+    function lookupDeviceRate(rateResult, device) {
+        if (!rateResult || !rateResult.available || !device) return null;
+        const rates = rateResult.rates || {};
+        if (device.mac && rates[device.mac]) return rates[device.mac];
+        const ips = toArray(device.ips).length ? device.ips : [device.ip];
+        for (const ip of ips) {
+            if (ip && rates[ip]) return rates[ip];
+        }
+        return null;
+    }
+
+    /* ------------------------------------------------------------------
+     * UCI /etc/config/dashboard 最小版：卡片显隐 + 设备别名
+     * ------------------------------------------------------------------ */
+    const CARD_IDS = [
+        'summary', 'network', 'traffic', 'app-dist', 'active-apps',
+        'top-domains', 'system', 'devices', 'realtime-domains',
+    ];
+
+    function normalizeDashboardConfig(raw) {
+        const cfg = raw || {};
+        const hidden = [];
+        toArray(cfg.hidden_cards).forEach((id) => {
+            const value = String(id || '');
+            if (CARD_IDS.indexOf(value) !== -1 && hidden.indexOf(value) === -1) hidden.push(value);
+        });
+        const aliases = {};
+        const rawAliases = cfg.aliases && typeof cfg.aliases === 'object' ? cfg.aliases : {};
+        Object.keys(rawAliases).forEach((key) => {
+            const mac = normalizeMac(key);
+            const name = cleanHostname(String(rawAliases[key] || '').replace(/[\u0000-\u001f\u007f]/g, ''));
+            if (mac && name) aliases[mac] = name;
+        });
+        return { hidden_cards: hidden, aliases: aliases };
+    }
+
+    function defaultDashboardConfig() {
+        return { hidden_cards: [], aliases: {} };
+    }
+
     return {
         pickActiveAppState: pickActiveAppState,
         deriveTrafficSnapshot: deriveTrafficSnapshot,
         isLikelyDomain: isLikelyDomain,
         filterDomainRows: filterDomainRows,
         classifyDevice: classifyDevice,
+        escapeHtml: escapeHtml,
+        safeIconUrl: safeIconUrl,
+        toSafeCount: toSafeCount,
+        normalizeMac: normalizeMac,
+        mergeDevices: mergeDevices,
+        computeDeviceRates: computeDeviceRates,
+        lookupDeviceRate: lookupDeviceRate,
+        CARD_IDS: CARD_IDS.slice(),
+        normalizeDashboardConfig: normalizeDashboardConfig,
+        defaultDashboardConfig: defaultDashboardConfig,
     };
 });

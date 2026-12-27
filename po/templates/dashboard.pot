@@ -179,3 +179,19 @@ msgstr ""
 
 msgid "m"
 msgstr ""
+
+
+msgid "Card Display"
+msgstr ""
+
+msgid "Reset Default Layout"
+msgstr ""
+
+msgid "Device Alias"
+msgstr ""
+
+msgid "Rate Unavailable"
+msgstr ""
+
+msgid "OAF Degraded Mode"
+msgstr ""

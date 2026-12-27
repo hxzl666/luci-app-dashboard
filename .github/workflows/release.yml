@@ -13,11 +13,49 @@ permissions:
 
 env:
   PKG_NAME: luci-app-dashboard
+  APK_TOOLS_VERSION: "3.0.15-r0"
+  # 首选无反爬 WAF 的多 CDN 镜像源（Alpine 官方 Fastly CDN / Kernel.org / 阿里云镜像 apk-tools-static）
+  APK_TOOLS_PKG_NAME: "apk-tools-static-3.0.15-r0.apk"
+  APK_TOOLS_PKG_SHA256: "3c82b5702b799eae126d4d4f5a794fa46e17d98d35512ef19f104593102994ca"
+  APK_STATIC_SHA256: "4401f6f7e2bfdd2dbe991231a93dfd78c6ef77658bb9ed0e77b1147deeadadad"
+  # 永久固定版本归档源（防止 Alpine 分支未来滚动升级替换旧修订包）
+  APK_STATIC_GITLAB_3_0_15_URL: "https://gitlab.alpinelinux.org/api/v4/projects/5/packages/generic/v3.0.15/x86_64/apk.static"
+  APK_STATIC_GITLAB_3_0_15_SHA256: "77d2ce97f739b54eb82162b34c66275df37add1c02c2c6a51c0a130d8f198c41"
+  APK_STATIC_GITLAB_3_0_8_URL: "https://gitlab.alpinelinux.org/api/v4/projects/5/packages/generic/v3.0.8/x86_64/apk.static"
+  APK_STATIC_GITLAB_3_0_8_SHA256: "11758d76de3699c7606152357f415f55879743ccf0e3d8942d5ba98cf29a3c86"
 
 jobs:
+  verify:
+    name: Verify tests and syntax
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run unit tests and syntax checks
+        run: |
+          set -euo pipefail
+          sh -n install.sh
+          sh -n dashboard-core/files/dashboard-core.init
+          node --check htdocs/luci-static/dashboard/dashboard-data.js
+          node --check htdocs/luci-static/dashboard/dashboard.js
+          node --check htdocs/luci-static/dashboard/lucide.min.js
+          node --check test/local-mock.js
+          node --check test/dashboard-data.test.cjs
+          node --test test/dashboard-data.test.cjs
+          gcc -Wall -Wextra -Werror -O2 -pthread -o /tmp/dashboard-core-ci dashboard-core/src/dashboard_core.c
+          rm -f /tmp/dashboard-core-ci
+
   build-luci:
     name: Build LuCI packages (${{ matrix.sdk_arch }})
     runs-on: ubuntu-latest
+    needs:
+      - verify
     strategy:
       fail-fast: false
       matrix:
@@ -39,6 +77,7 @@ jobs:
             --exclude '.git' \
             --exclude '.github' \
             --exclude '.feed' \
+            --exclude 'test' \
             ./ ./.feed/${{ env.PKG_NAME }}/
 
       - name: Build LuCI package
@@ -68,8 +107,8 @@ jobs:
           echo "All built packages (${ext}):"
           find bin -type f -name "*.${ext}" | sort
 
-          # ipk 命名: luci-app-dashboard_0.2.0-1_all.ipk (下划线)
-          # apk 命名: luci-app-dashboard-0.2.0-r1.apk (横线)
+          # ipk 命名: luci-app-dashboard_0.3.0-1_all.ipk (下划线)
+          # apk 命名: luci-app-dashboard-0.3.0-r1.apk (横线)
           app_pkg="$(find bin -type f \( -name "luci-app-dashboard_*.${ext}" -o -name "luci-app-dashboard-*.${ext}" \) ! -name "luci-i18n-*" | sort | head -n 1)"
           i18n_pkg="$(find bin -type f \( -name "luci-i18n-dashboard-zh-cn_*.${ext}" -o -name "luci-i18n-dashboard-zh-cn-*.${ext}" \) | sort | head -n 1)"
 
@@ -98,6 +137,8 @@ jobs:
   build-core:
     name: Build dashboard-core (${{ matrix.sdk_arch }})
     runs-on: ubuntu-latest
+    needs:
+      - verify
     strategy:
       fail-fast: false
       matrix:
@@ -131,6 +172,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Cache verified apk.static (${{ env.APK_TOOLS_VERSION }})
+        if: matrix.ver == '25.12'
+        uses: actions/cache@v4
+        with:
+          path: .cache/apk-tools
+          key: apk-static-x86_64-${{ env.APK_TOOLS_VERSION }}-${{ env.APK_STATIC_SHA256 }}
+
       - name: Prepare local feed layout
         run: |
           rm -rf .feed
@@ -138,7 +186,9 @@ jobs:
           rsync -a \
             --exclude '.git' \
             --exclude '.github' \
+            --exclude '.cache' \
             --exclude '.feed' \
+            --exclude 'test' \
             ./ ./.feed/${{ env.PKG_NAME }}/
 
       - name: Build backend package
@@ -171,9 +221,8 @@ jobs:
           echo "All built packages (${ext}):"
           find bin -type f -name "*.${ext}" | sort | tee -a "$GITHUB_STEP_SUMMARY" | sed 's/^/  /'
 
-          # ipk 命名: dashboard-core_0.2.0-1_arch.ipk (下划线)
-          # apk 命名: dashboard-core-0.2.0-r1.apk (横线)
-          # 统一用 dashboard-core[_-]* 匹配两种格式
+          # ipk 命名: dashboard-core_0.3.0-1_arch.ipk (下划线)
+          # apk 命名: dashboard-core-0.3.0-r1.apk (横线)
           core_pkg="$(find bin -type f \( -name "dashboard-core_*.${ext}" -o -name "dashboard-core-*.${ext}" \) | sort | head -n 1)"
           echo "- core_pkg: \`${core_pkg:-EMPTY}\`" >> "$GITHUB_STEP_SUMMARY"
           if [ -z "$core_pkg" ]; then
@@ -182,12 +231,9 @@ jobs:
             echo "Missing dashboard-core ${ext}" && exit 1
           fi
 
-          # ipk: dashboard-core_0.2.0-1_aarch64_generic.ipk → arch=aarch64_generic
-          # apk: bin/packages/aarch64_cortex-a53/action/dashboard-core-0.2.0-r1.apk → arch 从路径提取
           if [ "$ext" = "ipk" ]; then
             core_arch="$(basename "$core_pkg" ".${ext}" | sed -E 's/^dashboard-core_[^_]+_(.+)$/\1/')"
           else
-            # apk: 从路径 bin/packages/<arch>/action/ 提取架构
             core_arch="$(echo "$core_pkg" | sed -E 's|.*bin/packages/([^/]+)/action/.*|\1|')"
           fi
           echo "- core_arch: \`${core_arch:-EMPTY}\`" >> "$GITHUB_STEP_SUMMARY"
@@ -199,14 +245,87 @@ jobs:
           extract_ok=0
 
           if [ "$ext" = "apk" ]; then
-            # ---- apk v3 (ADB 容器) 格式：必须用 apk-tools 解包 ----
-            echo "- 提取: apk v3 容器 → apk-tools 解包" >> "$GITHUB_STEP_SUMMARY"
-            # runner 是 x86_64，下载静态 apk 二进制
-            APK_TOOL="$GITHUB_WORKSPACE/.github/bin/apk.static"
-            # apk.static 已内置仓库（x86_64 静态二进制），无需外部下载
-            if [ ! -s "$APK_TOOL" ]; then
-              echo "::error::仓库内 apk.static 缺失" && exit 1
+            # ---- apk v3 (ADB 容器) 格式：多源备用拉取 apk.static 并强制精确校验 SHA256 ----
+            echo "- 提取: apk v3 容器 → apk-tools (${APK_TOOLS_VERSION}) 解包" >> "$GITHUB_STEP_SUMMARY"
+            mkdir -p "$GITHUB_WORKSPACE/.cache/apk-tools"
+            APK_TOOL="$GITHUB_WORKSPACE/.cache/apk-tools/apk.static"
+
+            verify_sha256_exact() {
+              expected_digest="$1"
+              target_path="$2"
+              [ -s "$target_path" ] && printf '%s  %s\n' "$expected_digest" "$target_path" | sha256sum -c - >/dev/null 2>&1
+            }
+
+            verify_cached_apk_static() {
+              verify_sha256_exact "$APK_STATIC_SHA256" "$APK_TOOL" \
+                || verify_sha256_exact "$APK_STATIC_GITLAB_3_0_15_SHA256" "$APK_TOOL" \
+                || verify_sha256_exact "$APK_STATIC_GITLAB_3_0_8_SHA256" "$APK_TOOL"
+            }
+
+            if verify_cached_apk_static; then
+              echo "- apk.static: 命中缓存且 SHA256 校验通过" >> "$GITHUB_STEP_SUMMARY"
+            else
+              rm -f "$APK_TOOL"
+              APK_DL_OK=0
+              APK_DL_SOURCE=""
+              apk_dl_tmp="$(mktemp -d)"
+
+              # 第一梯队：无 go-away 反爬限流的多 CDN 镜像源（验证外层 .apk 与内层 sbin/apk.static 双重 SHA256）
+              for cdn_base in \
+                "https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64" \
+                "https://mirrors.edge.kernel.org/alpine/v3.23/main/x86_64" \
+                "https://mirrors.aliyun.com/alpine/v3.23/main/x86_64"; do
+                cdn_url="${cdn_base}/${APK_TOOLS_PKG_NAME}"
+                pkg_tmp="${apk_dl_tmp}/${APK_TOOLS_PKG_NAME}"
+                rm -f "$pkg_tmp" "$APK_TOOL"
+                if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 15 --max-time 60 -o "$pkg_tmp" "$cdn_url"; then
+                  if verify_sha256_exact "$APK_TOOLS_PKG_SHA256" "$pkg_tmp" \
+                    && tar -xzOf "$pkg_tmp" sbin/apk.static > "$APK_TOOL" 2>/dev/null \
+                    && verify_sha256_exact "$APK_STATIC_SHA256" "$APK_TOOL"; then
+                    APK_DL_OK=1
+                    APK_DL_SOURCE="$cdn_url"
+                    break
+                  fi
+                  echo "::warning::CDN 源 ${cdn_url} SHA256 校验或解包不匹配，尝试下一备用源..."
+                else
+                  echo "::warning::CDN 源 ${cdn_url} 下载未命中，尝试下一备用源..."
+                fi
+                rm -f "$pkg_tmp" "$APK_TOOL"
+              done
+
+              # 第二梯队：GitLab 不可变版本归档源（带随机退避抖动防止 4 矩阵并发触发限流，同样强制 SHA256）
+              if [ "$APK_DL_OK" -ne 1 ]; then
+                for gl_entry in \
+                  "${APK_STATIC_GITLAB_3_0_15_SHA256}|${APK_STATIC_GITLAB_3_0_15_URL}" \
+                  "${APK_STATIC_GITLAB_3_0_8_SHA256}|${APK_STATIC_GITLAB_3_0_8_URL}"; do
+                  gl_sha="${gl_entry%%|*}"
+                  gl_url="${gl_entry#*|}"
+                  for attempt in 1 2 3; do
+                    sleep $((1 + RANDOM % 4))
+                    rm -f "$APK_TOOL"
+                    if curl -fsSL --retry 2 --retry-all-errors --connect-timeout 20 --max-time 90 -o "$APK_TOOL" "$gl_url"; then
+                      if verify_sha256_exact "$gl_sha" "$APK_TOOL"; then
+                        APK_DL_OK=1
+                        APK_DL_SOURCE="$gl_url"
+                        break 2
+                      fi
+                      echo "::warning::归档源 ${gl_url} SHA256 校验不匹配(第${attempt}次)..."
+                    else
+                      echo "::warning::归档源 ${gl_url} 下载失败(第${attempt}次)..."
+                    fi
+                    rm -f "$APK_TOOL"
+                  done
+                done
+              fi
+
+              rm -rf "$apk_dl_tmp"
+              if [ "$APK_DL_OK" -ne 1 ]; then
+                rm -f "$APK_TOOL"
+                echo "::error::所有备用源的 apk.static 下载或 SHA256 校验均失败" && exit 1
+              fi
+              echo "- apk.static: 远程拉取且 SHA256 校验通过 (${APK_DL_SOURCE})" >> "$GITHUB_STEP_SUMMARY"
             fi
+
             chmod +x "$APK_TOOL"
             "$APK_TOOL" --version >/dev/null 2>&1 || { echo "::error::apk-tools 不是 x86_64 可执行" && exit 1; }
             mkdir -p "$core_tmp/root"
@@ -219,7 +338,7 @@ jobs:
               echo "::error::apk 解包后未找到 usr/bin/dashboard-core; 已解包文件: $(find "$core_tmp/root" -type f 2>/dev/null | head -10 | tr '\n' ' ')"
             fi
           else
-            # ---- ipk：tar 格式（外层 debian-binary+control.tar.gz+data.tar.gz）或 ar 归档 ----
+            # ---- ipk：tar 格式（外层 debian-binary+control.tar.gz+data.tar.gz）----
             extract_from_tar() {
               archive="$1"
               entry="$(tar -tf "$archive" 2>/dev/null | grep -E '(^|/)usr/bin/dashboard-core$' | head -n 1 || true)"
@@ -229,7 +348,6 @@ jobs:
               fi
               tar -xOf "$archive" "$entry" > "$core_out"
             }
-            # 尝试直接当 tar 处理（tar 格式 ipk / 内层 data.tar.gz）
             if tar -tf "$core_pkg" >/dev/null 2>&1; then
               echo "- ipk tar 分支: 外层 tar 直接可读" >> "$GITHUB_STEP_SUMMARY"
               data_entry="$(tar -tf "$core_pkg" | grep -E '(^|/)data\.tar\.' | head -n 1 || true)"
@@ -307,7 +425,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Show release files
+      - name: Verify release assets and generate SHA256SUMS
         run: |
           set -euo pipefail
           ls -lah dist
@@ -330,6 +448,16 @@ jobs:
           test -f dist/dashboard-core-x86-25.12.apk || (echo "Missing dashboard-core-x86-25.12.apk" && exit 1)
           ! compgen -G "dist/dashboard-core.ipk" >/dev/null || (echo "dashboard-core.ipk must not be released as a generic asset" && exit 1)
           ! compgen -G "dist/kmod-dashboard-monitor_*.ipk" >/dev/null || (echo "kmod assets must not be released" && exit 1)
+
+          (
+            cd dist
+            rm -f SHA256SUMS
+            LC_ALL=C sha256sum * | sort -k 2 > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          test -s dist/SHA256SUMS || (echo "Failed to generate dist/SHA256SUMS" && exit 1)
+          echo "Generated SHA256SUMS:"
+          cat dist/SHA256SUMS
 
       - name: Create Release and upload assets
         uses: softprops/action-gh-release@v2

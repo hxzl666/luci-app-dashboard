@@ -129,10 +129,16 @@ unsigned int sleep(unsigned int seconds);
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netinet/in.h>
+#include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -140,9 +146,9 @@ unsigned int sleep(unsigned int seconds);
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
-#include <pthread.h>
 #endif
 
 #define DEFAULT_LISTEN_HOST "127.0.0.1"
@@ -206,14 +212,6 @@ static void buf_init(struct buffer *b)
     b->cap = 8192;
     b->len = 0;
     b->data = calloc(1, b->cap);
-}
-
-static void buf_free(struct buffer *b)
-{
-    free(b->data);
-    b->data = NULL;
-    b->len = 0;
-    b->cap = 0;
 }
 
 static void buf_reserve(struct buffer *b, size_t extra)
@@ -313,22 +311,6 @@ static unsigned long long read_ull_file(const char *path)
     return strtoull(line, NULL, 10);
 }
 
-static void read_cmd(const char *cmd, char *out, size_t out_len)
-{
-    FILE *p;
-    if (out_len) {
-        out[0] = '\0';
-    }
-    p = popen(cmd, "r");
-    if (!p) {
-        return;
-    }
-    if (fgets(out, (int)out_len, p)) {
-        trim(out);
-    }
-    pclose(p);
-}
-
 static void json_string(struct buffer *b, const char *s)
 {
     const unsigned char *p = (const unsigned char *)(s ? s : "");
@@ -363,12 +345,13 @@ static void json_key_string(struct buffer *b, const char *key, const char *value
     json_string(b, value);
 }
 
-static void get_default_iface(char *iface, size_t len)
+static void get_default_route(char *iface, size_t iface_len, char *gateway, size_t gw_len)
 {
     FILE *f = fopen("/proc/net/route", "r");
     char line[512];
 
-    iface[0] = '\0';
+    if (iface && iface_len) iface[0] = '\0';
+    if (gateway && gw_len) gateway[0] = '\0';
     if (!f) {
         return;
     }
@@ -376,12 +359,30 @@ static void get_default_iface(char *iface, size_t len)
     while (fgets(line, sizeof(line), f)) {
         char name[64] = "";
         char dest[32] = "";
-        if (sscanf(line, "%63s %31s", name, dest) == 2 && strcmp(dest, "00000000") == 0) {
-            snprintf(iface, len, "%s", name);
+        char gw_hex[32] = "";
+        if (sscanf(line, "%63s %31s %31s", name, dest, gw_hex) == 3 && strcmp(dest, "00000000") == 0) {
+            if (iface && iface_len) {
+                snprintf(iface, iface_len, "%s", name);
+            }
+            if (gateway && gw_len) {
+                unsigned long raw_gw = strtoul(gw_hex, NULL, 16);
+                if (raw_gw != 0) {
+                    struct in_addr gw_addr;
+                    gw_addr.s_addr = (uint32_t)raw_gw;
+                    if (!inet_ntop(AF_INET, &gw_addr, gateway, (socklen_t)gw_len)) {
+                        gateway[0] = '\0';
+                    }
+                }
+            }
             break;
         }
     }
     fclose(f);
+}
+
+static void get_default_iface(char *iface, size_t len)
+{
+    get_default_route(iface, len, NULL, 0);
 }
 
 static void get_openwrt_release_value(const char *key, char *out, size_t out_len)
@@ -408,7 +409,9 @@ static void get_openwrt_release_value(const char *key, char *out, size_t out_len
                     *end = '\0';
                 }
             }
-            snprintf(out, out_len, "%s", v);
+            if (out && out_len > 0) {
+                snprintf(out, out_len, "%.*s", (int)(out_len - 1), v);
+            }
             break;
         }
     }
@@ -491,6 +494,40 @@ static int get_cpu_usage(void)
     return usage;
 }
 
+static bool read_temperature_celsius(double *temp_out)
+{
+    char temp_line[64];
+    char path[160];
+
+    for (int i = 0; i < 16; i++) {
+        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", i);
+        if (read_first_line(path, temp_line, sizeof(temp_line))) {
+            long raw = strtol(temp_line, NULL, 10);
+            double c = raw >= 1000 ? ((double)raw / 1000.0) : (double)raw;
+            if (c > 0.0 && c < 150.0) {
+                *temp_out = c;
+                return true;
+            }
+        }
+    }
+
+    for (int i = 0; i < 16; i++) {
+        for (int j = 1; j <= 8; j++) {
+            snprintf(path, sizeof(path), "/sys/class/hwmon/hwmon%d/temp%d_input", i, j);
+            if (read_first_line(path, temp_line, sizeof(temp_line))) {
+                long raw = strtol(temp_line, NULL, 10);
+                double c = raw >= 1000 ? ((double)raw / 1000.0) : (double)raw;
+                if (c > 0.0 && c < 150.0) {
+                    *temp_out = c;
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
 static void append_system_status(struct buffer *b)
 {
     char model[MAX_TEXT] = "";
@@ -498,9 +535,9 @@ static void append_system_status(struct buffer *b)
     char kernel[MAX_TEXT] = "";
     char hostname[MAX_TEXT] = "";
     char uptime_line[128] = "";
-    char temp_line[64] = "";
     unsigned long uptime = 0;
-    int temp = 0;
+    double temp = 0.0;
+    bool has_temp = false;
     int mem_usage = 0;
     int cpu_usage = get_cpu_usage();
 
@@ -523,19 +560,7 @@ static void append_system_status(struct buffer *b)
         uptime = (unsigned long)strtod(uptime_line, NULL);
     }
 
-    for (int i = 0; i < 10; i++) {
-        char path[128];
-        snprintf(path, sizeof(path), "/sys/class/thermal/thermal_zone%d/temp", i);
-        if (read_first_line(path, temp_line, sizeof(temp_line))) {
-            temp = atoi(temp_line);
-            if (temp > 1000) {
-                temp /= 1000;
-            }
-            if (temp > 0) {
-                break;
-            }
-        }
-    }
+    has_temp = read_temperature_celsius(&temp);
 
     FILE *mf = fopen("/proc/meminfo", "r");
     if (mf) {
@@ -565,18 +590,99 @@ static void append_system_status(struct buffer *b)
     json_key_string(b, "firmware", firmware);
     buf_append(b, ",");
     json_key_string(b, "kernel", kernel);
-    buf_printf(b, ",\"temp\":%d,\"systime_raw\":%ld,\"uptime_raw\":%lu,\"cpuUsage\":%d,\"memUsage\":%d}",
-               temp, (long)time(NULL), uptime, cpu_usage, mem_usage);
+    if (has_temp) {
+        buf_printf(b, ",\"has_temp\":true,\"temp\":%.1f", temp);
+    } else {
+        buf_append(b, ",\"has_temp\":false,\"temp\":null");
+    }
+    buf_printf(b, ",\"systime_raw\":%ld,\"uptime_raw\":%lu,\"cpuUsage\":%d,\"memUsage\":%d}",
+               (long)time(NULL), uptime, cpu_usage, mem_usage);
 }
 
-static void append_network_status(struct buffer *b, const char *iface)
+static void read_interface_ips(const char *wan_iface, char *wan_ip, size_t wan_ip_len,
+                               char *wan_ipv6, size_t wan_ipv6_len,
+                               char *lan_ip, size_t lan_ip_len)
+{
+    if (wan_ip_len) wan_ip[0] = '\0';
+    if (wan_ipv6_len) wan_ipv6[0] = '\0';
+    if (lan_ip_len) lan_ip[0] = '\0';
+#ifndef _WIN32
+    struct ifaddrs *ifaddr = NULL;
+    if (getifaddrs(&ifaddr) != 0 || !ifaddr) {
+        return;
+    }
+
+    for (struct ifaddrs *ifa = ifaddr; ifa != NULL; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || !ifa->ifa_name) {
+            continue;
+        }
+        int family = ifa->ifa_addr->sa_family;
+        if (family == AF_INET) {
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            if (wan_iface && wan_iface[0] && wan_ip[0] == '\0' && strcmp(ifa->ifa_name, wan_iface) == 0) {
+                inet_ntop(AF_INET, &sin->sin_addr, wan_ip, (socklen_t)wan_ip_len);
+            }
+            if (lan_ip[0] == '\0' && strcmp(ifa->ifa_name, "br-lan") == 0) {
+                inet_ntop(AF_INET, &sin->sin_addr, lan_ip, (socklen_t)lan_ip_len);
+            }
+        } else if (family == AF_INET6 && wan_iface && wan_iface[0] && wan_ipv6[0] == '\0' &&
+                   strcmp(ifa->ifa_name, wan_iface) == 0) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)ifa->ifa_addr;
+            if (!IN6_IS_ADDR_LINKLOCAL(&sin6->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&sin6->sin6_addr)) {
+                inet_ntop(AF_INET6, &sin6->sin6_addr, wan_ipv6, (socklen_t)wan_ipv6_len);
+            }
+        }
+    }
+    freeifaddrs(ifaddr);
+#endif
+}
+
+static int read_resolv_dns(char dns_list[][64], int max_dns)
+{
+    static const char *const files[] = {
+        "/tmp/resolv.conf.d/resolv.conf.auto",
+        "/etc/resolv.conf",
+        NULL,
+    };
+    int count = 0;
+
+    for (int i = 0; files[i] && count < max_dns; i++) {
+        FILE *f = fopen(files[i], "r");
+        if (!f) continue;
+        char line[256];
+        while (count < max_dns && fgets(line, sizeof(line), f)) {
+            char ns[64] = "";
+            if (sscanf(line, "nameserver %63s", ns) == 1 && ns[0] != '\0') {
+                if (strcmp(ns, "127.0.0.1") == 0 || strcmp(ns, "::1") == 0) {
+                    if (files[i + 1] != NULL) continue;
+                }
+                bool dup = false;
+                for (int k = 0; k < count; k++) {
+                    if (strcmp(dns_list[k], ns) == 0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    snprintf(dns_list[count], 64, "%s", ns);
+                    count++;
+                }
+            }
+        }
+        fclose(f);
+        if (count > 0) break;
+    }
+    return count;
+}
+
+static void append_network_status(struct buffer *b, const char *iface, const char *default_gw)
 {
     char wan_ip[128] = "";
     char wan_ipv6[128] = "";
     char lan_ip[128] = "";
     char gateway[128] = "";
-    char dns[128] = "";
-    char cmd[384];
+    char dns_list[4][64];
+    int dns_count = 0;
     bool online = iface && iface[0];
     /* 验证接口名格式：仅允许字母、数字、连字符、下划线和点 */
     if (online) {
@@ -588,16 +694,12 @@ static void append_network_status(struct buffer *b, const char *iface)
         }
     }
 
-    if (online) {
-        snprintf(cmd, sizeof(cmd), "ip -4 addr show dev '%s' 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1", iface);
-        read_cmd(cmd, wan_ip, sizeof(wan_ip));
-        snprintf(cmd, sizeof(cmd), "ip -6 addr show dev '%s' scope global 2>/dev/null | awk '/inet6 / {print $2; exit}' | cut -d/ -f1", iface);
-        read_cmd(cmd, wan_ipv6, sizeof(wan_ipv6));
+    read_interface_ips(online ? iface : "", wan_ip, sizeof(wan_ip),
+                       wan_ipv6, sizeof(wan_ipv6), lan_ip, sizeof(lan_ip));
+    if (default_gw && default_gw[0]) {
+        snprintf(gateway, sizeof(gateway), "%s", default_gw);
     }
-
-    read_cmd("ip -4 addr show dev br-lan 2>/dev/null | awk '/inet / {print $2; exit}' | cut -d/ -f1", lan_ip, sizeof(lan_ip));
-    read_cmd("ip route 2>/dev/null | awk '/^default/ {print $3; exit}'", gateway, sizeof(gateway));
-    read_cmd("awk '/^nameserver/ {print $2; exit}' /tmp/resolv.conf.d/resolv.conf.auto /etc/resolv.conf 2>/dev/null", dns, sizeof(dns));
+    dns_count = read_resolv_dns(dns_list, 4);
 
     buf_append(b, "\"status\":{");
     buf_printf(b, "\"online\":%s,\"internet\":", online ? "true" : "false");
@@ -625,7 +727,10 @@ static void append_network_status(struct buffer *b, const char *iface)
     buf_append(b, ",\"lan\":{\"ip\":");
     json_string(b, lan_ip);
     buf_append(b, ",\"dns\":[");
-    if (dns[0]) json_string(b, dns);
+    for (int i = 0; i < dns_count; i++) {
+        if (i > 0) buf_append(b, ",");
+        json_string(b, dns_list[i]);
+    }
     buf_append(b, "]},\"wan\":{\"ip\":");
     json_string(b, wan_ip);
     buf_append(b, ",\"ipv6\":");
@@ -633,7 +738,10 @@ static void append_network_status(struct buffer *b, const char *iface)
     buf_append(b, ",\"gateway\":");
     json_string(b, gateway);
     buf_append(b, ",\"dns\":[");
-    if (dns[0]) json_string(b, dns);
+    for (int i = 0; i < dns_count; i++) {
+        if (i > 0) buf_append(b, ",");
+        json_string(b, dns_list[i]);
+    }
     buf_append(b, "]}}");
 }
 
@@ -744,14 +852,58 @@ static void *traffic_sampler_thread(void *arg)
 static void start_traffic_sampler(void)
 {
     pthread_t tid;
-    if (pthread_create(&tid, NULL, traffic_sampler_thread, NULL) != 0) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 256 * 1024);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&tid, &attr, traffic_sampler_thread, NULL) != 0) {
         fprintf(stderr, "dashboard-core: failed to start traffic sampler thread\n");
-        return;
     }
-    pthread_detach(tid);
+    pthread_attr_destroy(&attr);
 }
 #endif
 
+static bool normalize_mac_addr(const char *raw, char *out, size_t out_len)
+{
+    char tmp[24];
+    int idx = 0;
+
+    if (out_len < 18 || !raw) {
+        if (out_len) out[0] = '\0';
+        return false;
+    }
+
+    while (*raw && isspace((unsigned char)*raw)) raw++;
+    for (int i = 0; raw[i] && idx < 17; i++) {
+        char c = raw[i];
+        if (c == '-') c = ':';
+        else c = (char)toupper((unsigned char)c);
+        tmp[idx++] = c;
+    }
+    tmp[idx] = '\0';
+
+    if (idx != 17) {
+        out[0] = '\0';
+        return false;
+    }
+    for (int i = 0; i < 17; i++) {
+        if ((i % 3) == 2) {
+            if (tmp[i] != ':') {
+                out[0] = '\0';
+                return false;
+            }
+        } else if (!isxdigit((unsigned char)tmp[i])) {
+            out[0] = '\0';
+            return false;
+        }
+    }
+    if (strcmp(tmp, "00:00:00:00:00:00") == 0 || strcmp(tmp, "FF:FF:FF:FF:FF:FF") == 0) {
+        out[0] = '\0';
+        return false;
+    }
+    snprintf(out, out_len, "%s", tmp);
+    return true;
+}
 
 static int load_devices(struct device *devices, int max_devices)
 {
@@ -761,13 +913,28 @@ static int load_devices(struct device *devices, int max_devices)
     if (leases) {
         char line[512];
         while (count < max_devices && fgets(line, sizeof(line), leases)) {
-            char ts[64] = "", mac[64] = "", ip[64] = "", name[128] = "";
-            if (sscanf(line, "%63s %63s %63s %127s", ts, mac, ip, name) >= 3) {
-                snprintf(devices[count].ip, sizeof(devices[count].ip), "%s", ip);
-                snprintf(devices[count].mac, sizeof(devices[count].mac), "%s", mac);
-                snprintf(devices[count].name, sizeof(devices[count].name), "%s", strcmp(name, "*") == 0 ? "" : name);
-                devices[count].active = false;
-                count++;
+            char ts[64] = "", raw_mac[64] = "", ip[64] = "", name[128] = "";
+            char mac[24] = "";
+            if (sscanf(line, "%63s %63s %63s %127s", ts, raw_mac, ip, name) >= 3 &&
+                normalize_mac_addr(raw_mac, mac, sizeof(mac))) {
+                int existing = -1;
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(devices[i].mac, mac) == 0) {
+                        existing = i;
+                        break;
+                    }
+                }
+                int slot = existing >= 0 ? existing : count++;
+                snprintf(devices[slot].ip, sizeof(devices[slot].ip), "%s", ip);
+                snprintf(devices[slot].mac, sizeof(devices[slot].mac), "%s", mac);
+                if (strcmp(name, "*") != 0 && name[0] != '\0') {
+                    snprintf(devices[slot].name, sizeof(devices[slot].name), "%s", name);
+                } else if (existing < 0) {
+                    devices[slot].name[0] = '\0';
+                }
+                if (existing < 0) {
+                    devices[slot].active = false;
+                }
             }
         }
         fclose(leases);
@@ -777,17 +944,26 @@ static int load_devices(struct device *devices, int max_devices)
     if (arp) {
         char line[512];
         while (fgets(line, sizeof(line), arp)) {
-            char ip[64], hw[64], flags[64], mac[64];
-            if (sscanf(line, "%63s %63s %63s %63s", ip, hw, flags, mac) == 4 && strcmp(ip, "IP") != 0) {
+            char ip[64], hw[64], flags[64], raw_mac[64];
+            char mac[24] = "";
+            if (sscanf(line, "%63s %63s %63s %63s", ip, hw, flags, raw_mac) == 4 &&
+                strcmp(ip, "IP") != 0 &&
+                normalize_mac_addr(raw_mac, mac, sizeof(mac))) {
+                long flag_bits = strtol(flags, NULL, 16);
+                bool complete = (flag_bits & 0x2) != 0;
+                if (!complete) {
+                    continue;
+                }
                 bool found = false;
                 for (int i = 0; i < count; i++) {
-                    if (strcmp(devices[i].ip, ip) == 0) {
-                        devices[i].active = strcmp(flags, "0x2") == 0;
+                    if (strcmp(devices[i].mac, mac) == 0) {
+                        snprintf(devices[i].ip, sizeof(devices[i].ip), "%s", ip);
+                        devices[i].active = true;
                         found = true;
                         break;
                     }
                 }
-                if (!found && count < max_devices && strcmp(flags, "0x2") == 0) {
+                if (!found && count < max_devices) {
                     snprintf(devices[count].ip, sizeof(devices[count].ip), "%s", ip);
                     snprintf(devices[count].mac, sizeof(devices[count].mac), "%s", mac);
                     devices[count].name[0] = '\0';
@@ -1967,8 +2143,7 @@ static void load_feature_cfg() {
             int class_id;
             char class_cn[64];
             if (sscanf(trimmed, "#class %63s %d %63s", class_key, &class_id, class_cn) >= 1) {
-                strncpy(current_class, class_key, sizeof(current_class) - 1);
-                current_class[sizeof(current_class) - 1] = '\0';
+                snprintf(current_class, sizeof(current_class), "%.*s", (int)(sizeof(current_class) - 1), class_key);
             }
             continue;
         }
@@ -2420,39 +2595,308 @@ static void extract_and_record(const char *line, int weight) {
     (void)weight;
 }
 
-static void parse_conntrack() {
-    FILE *p = popen("conntrack -L 2>/dev/null", "r");
-    if (!p) return;
-    char line[512];
-    while (fgets(line, sizeof(line), p)) {
-        char *dst = strstr(line, "dst=");
-        char *src = strstr(line, "src=");
-        if (dst) {
-            char ip[64];
-            if (sscanf(dst + 4, "%63[^ \t\r\n]", ip) == 1) {
-                const char *dom = lookup_ip(ip);
-                if (dom) {
-                    char src_ip[64] = "";
-                    if (src) {
-                        sscanf(src + 4, "%63[^ \t\r\n]", src_ip);
+/* ------------------------------------------------------------------
+ * 安全只读命令白名单与防进程风暴机制：
+ * 1. 严禁 popen("/bin/sh -c ...") 与任意参数拼接；所有外部只读命令采用固定 argv + execv。
+ * 2. poll 超时(1500ms) + 行数上限(8000) + 超时 SIGKILL + waitpid 回收，杜绝僵尸/挂死进程。
+ * 3. 日志文件与 /proc/net/nf_conntrack 优先使用进程内 fopen 直读（零 fork）。
+ * 4. 互斥锁单飞 + TTL 快照缓存（域名/应用 5s，databus 1s），杜绝并发请求触发进程风暴。
+ * ------------------------------------------------------------------ */
+enum fixed_cmd_id {
+    CMD_UBUS_APPFILTER_VISIT = 0,
+    CMD_LOGREAD_SBIN,
+    CMD_LOGREAD_USR,
+    CMD_CONNTRACK,
+    CMD_MAX_COUNT
+};
+
+static const char *const FIXED_CMD_UBUS_VISIT[] = {
+    "/bin/ubus", "-t", "2", "call", "appfilter", "visit_list", NULL
+};
+static const char *const FIXED_CMD_LOGREAD_SBIN[] = {
+    "/sbin/logread", "-l", "6000", NULL
+};
+static const char *const FIXED_CMD_LOGREAD_USR[] = {
+    "/usr/sbin/logread", "-l", "6000", NULL
+};
+static const char *const FIXED_CMD_CONNTRACK[] = {
+    "/usr/sbin/conntrack", "-L", NULL
+};
+
+static const char *const *get_fixed_cmd_argv(enum fixed_cmd_id id)
+{
+    switch (id) {
+    case CMD_UBUS_APPFILTER_VISIT: return FIXED_CMD_UBUS_VISIT;
+    case CMD_LOGREAD_SBIN:         return FIXED_CMD_LOGREAD_SBIN;
+    case CMD_LOGREAD_USR:          return FIXED_CMD_LOGREAD_USR;
+    case CMD_CONNTRACK:            return FIXED_CMD_CONNTRACK;
+    default:                       return NULL;
+    }
+}
+
+typedef void (*line_handler_fn)(const char *line, void *ctx);
+
+#ifndef _WIN32
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+        return (long long)ts.tv_sec * 1000LL + (long long)(ts.tv_nsec / 1000000L);
+    }
+    return (long long)time(NULL) * 1000LL;
+}
+#endif
+
+static bool run_whitelisted_cmd(enum fixed_cmd_id id, int timeout_ms, int max_lines,
+                                line_handler_fn on_line, void *ctx)
+{
+#ifdef _WIN32
+    (void)id; (void)timeout_ms; (void)max_lines; (void)on_line; (void)ctx;
+    return false;
+#else
+    const char *const *argv = get_fixed_cmd_argv(id);
+    if (!argv || !argv[0] || access(argv[0], X_OK) != 0) {
+        return false;
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        return false;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return false;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        if (pipefd[1] != STDOUT_FILENO) {
+            dup2(pipefd[1], STDOUT_FILENO);
+            close(pipefd[1]);
+        }
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            if (devnull != STDERR_FILENO) {
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+        }
+        execv(argv[0], (char *const *)argv);
+        _exit(127);
+    }
+
+    close(pipefd[1]);
+    int fl = fcntl(pipefd[0], F_GETFL, 0);
+    if (fl >= 0) {
+        fcntl(pipefd[0], F_SETFL, fl | O_NONBLOCK);
+    }
+
+    long long deadline = monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 1500);
+    char chunk[2048];
+    char line_buf[1024];
+    size_t line_len = 0;
+    int lines_seen = 0;
+    bool timed_out = false;
+
+    for (;;) {
+        long long remaining = deadline - monotonic_ms();
+        if (remaining <= 0) {
+            timed_out = true;
+            break;
+        }
+
+        struct pollfd pfd;
+        pfd.fd = pipefd[0];
+        pfd.events = POLLIN | POLLHUP;
+        pfd.revents = 0;
+
+        int pr = poll(&pfd, 1, (int)remaining);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (pr == 0) {
+            timed_out = true;
+            break;
+        }
+
+        ssize_t rd = read(pipefd[0], chunk, sizeof(chunk));
+        if (rd > 0) {
+            for (ssize_t i = 0; i < rd; i++) {
+                char c = chunk[i];
+                if (c == '\n') {
+                    line_buf[line_len] = '\0';
+                    if (on_line) on_line(line_buf, ctx);
+                    line_len = 0;
+                    lines_seen++;
+                    if (max_lines > 0 && lines_seen >= max_lines) {
+                        break;
                     }
-                    record_domain(dom, 1);
-                    record_realtime_domain(dom, src_ip);
+                } else if (c != '\r' && line_len < sizeof(line_buf) - 1) {
+                    line_buf[line_len++] = c;
                 }
+            }
+            if (max_lines > 0 && lines_seen >= max_lines) {
+                break;
+            }
+        } else if (rd == 0) {
+            break;
+        } else if (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+            break;
+        }
+    }
+
+    if (line_len > 0 && (!max_lines || lines_seen < max_lines)) {
+        line_buf[line_len] = '\0';
+        if (on_line) on_line(line_buf, ctx);
+        lines_seen++;
+    }
+
+    close(pipefd[0]);
+    if (timed_out || (max_lines > 0 && lines_seen >= max_lines)) {
+        kill(pid, SIGKILL);
+    }
+
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+
+    if (timed_out) {
+        return lines_seen > 0;
+    }
+    return (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 0) || lines_seen > 0;
+#endif
+}
+
+static bool contains_icase(const char *haystack, const char *needle)
+{
+    if (!haystack || !needle || !*needle) return false;
+    size_t nlen = strlen(needle);
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
+            i++;
+        }
+        if (i == nlen) return true;
+    }
+    return false;
+}
+
+static void parse_conntrack_line(const char *line, void *ctx)
+{
+    (void)ctx;
+    const char *dst = strstr(line, "dst=");
+    const char *src = strstr(line, "src=");
+    if (dst) {
+        char ip[64];
+        if (sscanf(dst + 4, "%63[^ \t\r\n]", ip) == 1) {
+            const char *dom = lookup_ip(ip);
+            if (dom) {
+                char src_ip[64] = "";
+                if (src) {
+                    sscanf(src + 4, "%63[^ \t\r\n]", src_ip);
+                }
+                record_domain(dom, 1);
+                record_realtime_domain(dom, src_ip);
             }
         }
     }
-    pclose(p);
 }
 
-static void parse_command_lines(const char *cmd) {
-    FILE *p = popen(cmd, "r");
-    if (!p) return;
-    char line[1024];
-    while (fgets(line, sizeof(line), p)) {
-        extract_and_record(line, 1);
+static void parse_conntrack(void)
+{
+    FILE *f = fopen("/proc/net/nf_conntrack", "r");
+    if (!f) {
+        f = fopen("/proc/net/ip_conntrack", "r");
     }
-    pclose(p);
+    if (f) {
+        char line[512];
+        int count = 0;
+        while (count < 8000 && fgets(line, sizeof(line), f)) {
+            parse_conntrack_line(line, NULL);
+            count++;
+        }
+        fclose(f);
+        return;
+    }
+    run_whitelisted_cmd(CMD_CONNTRACK, 1500, 8000, parse_conntrack_line, NULL);
+}
+
+static void on_generic_domain_line(const char *line, void *ctx)
+{
+    (void)ctx;
+    extract_and_record(line, 1);
+}
+
+struct logread_scan_ctx {
+    int dnsmasq_hits_before;
+    bool saw_dnsmasq;
+    bool saw_other_dns;
+};
+
+static int count_domain_hits(void);
+static void append_source_label(char *dst, size_t dst_len, const char *label);
+
+static void on_logread_line(const char *line, void *ctx)
+{
+    struct logread_scan_ctx *lctx = (struct logread_scan_ctx *)ctx;
+    bool is_dnsmasq = contains_icase(line, "dnsmasq");
+    bool is_other = !is_dnsmasq && (
+        contains_icase(line, "smartdns") || contains_icase(line, "adguardhome") ||
+        contains_icase(line, "mosdns") || contains_icase(line, "unbound") ||
+        contains_icase(line, "pdnsd") || contains_icase(line, "chinadns") ||
+        contains_icase(line, "openclash") || contains_icase(line, "passwall") ||
+        contains_icase(line, "mihomo") || contains_icase(line, "sing-box") ||
+        contains_icase(line, "homeproxy") || contains_icase(line, "appfilter")
+    );
+
+    if (!is_dnsmasq && !is_other) {
+        return;
+    }
+    int before = count_domain_hits();
+    extract_and_record(line, 1);
+    if (count_domain_hits() > before && lctx) {
+        if (is_dnsmasq) lctx->saw_dnsmasq = true;
+        if (is_other) lctx->saw_other_dns = true;
+    }
+}
+
+static void parse_log_file_tail(const char *label, const char *path, char *source, size_t source_len)
+{
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+
+    if (fseek(f, 0, SEEK_END) == 0) {
+        long sz = ftell(f);
+        long max_tail = 262144L; /* 仅读取末尾 256KB，防止大日志阻塞 */
+        if (sz > max_tail) {
+            fseek(f, sz - max_tail, SEEK_SET);
+            char discard[512];
+            if (!fgets(discard, sizeof(discard), f)) {
+                fclose(f);
+                return;
+            }
+        } else {
+            fseek(f, 0, SEEK_SET);
+        }
+    }
+
+    int before = count_domain_hits();
+    char line[1024];
+    int lines = 0;
+    while (lines < 6000 && fgets(line, sizeof(line), f)) {
+        extract_and_record(line, 1);
+        lines++;
+    }
+    fclose(f);
+
+    if (count_domain_hits() > before) {
+        append_source_label(source, source_len, label);
+    }
 }
 
 static int cmp_domain_count(const void *a, const void *b) {
@@ -2518,19 +2962,30 @@ static void append_source_label(char *dst, size_t dst_len, const char *label)
     strncat(dst, label, dst_len - used - 1);
 }
 
-static void parse_named_source(const char *label, const char *cmd, char *source, size_t source_len)
-{
-    int before = count_domain_hits();
-    parse_command_lines(cmd);
-    if (count_domain_hits() > before) {
-        append_source_label(source, source_len, label);
-    }
-}
+#ifndef _WIN32
+static pthread_mutex_t g_domains_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_databus_lock = PTHREAD_MUTEX_INITIALIZER;
+#define domains_lock() pthread_mutex_lock(&g_domains_lock)
+#define domains_unlock() pthread_mutex_unlock(&g_domains_lock)
+#define databus_lock() pthread_mutex_lock(&g_databus_lock)
+#define databus_unlock() pthread_mutex_unlock(&g_databus_lock)
+#else
+#define domains_lock() do {} while (0)
+#define domains_unlock() do {} while (0)
+#define databus_lock() do {} while (0)
+#define databus_unlock() do {} while (0)
+#endif
 
-static void append_domains_and_apps(struct buffer *b) {
+static char *g_domains_cache = NULL;
+static time_t g_domains_cache_ts = 0;
+static time_t g_oaf_retry_after = 0;
+
+static void build_domains_and_apps_locked(struct buffer *b)
+{
     char source[256] = "";
     char realtime_source[64] = "none";
     static bool feature_loaded = false;
+    time_t now = time(NULL);
 
     if (!feature_loaded) {
         load_feature_cfg();
@@ -2540,8 +2995,23 @@ static void append_domains_and_apps(struct buffer *b) {
     g_seq = 0;
     clear_hashes();
 
-    parse_named_source("appfilter", "ubus call appfilter visit_list 2>/dev/null", source, sizeof(source));
-    parse_named_source("dnsmasq-logread", "logread | grep -iE 'dnsmasq' | tail -n 12000", source, sizeof(source));
+    if (now >= g_oaf_retry_after) {
+        int before_oaf = count_domain_hits();
+        bool oaf_ok = run_whitelisted_cmd(CMD_UBUS_APPFILTER_VISIT, 1500, 4000, on_generic_domain_line, NULL);
+        if (!oaf_ok) {
+            g_oaf_retry_after = now + 30;
+        } else if (count_domain_hits() > before_oaf) {
+            append_source_label(source, sizeof(source), "appfilter");
+        }
+    }
+
+    struct logread_scan_ctx lctx = { 0, false, false };
+    if (!run_whitelisted_cmd(CMD_LOGREAD_SBIN, 1500, 6500, on_logread_line, &lctx)) {
+        run_whitelisted_cmd(CMD_LOGREAD_USR, 1500, 6500, on_logread_line, &lctx);
+    }
+    if (lctx.saw_dnsmasq) {
+        append_source_label(source, sizeof(source), "dnsmasq-logread");
+    }
 
     int before_conntrack = count_domain_hits();
     parse_conntrack();
@@ -2550,16 +3020,19 @@ static void append_domains_and_apps(struct buffer *b) {
         snprintf(realtime_source, sizeof(realtime_source), "conntrack+dnsmasq");
     }
 
-    parse_named_source("smartdns", "tail -n 6000 /tmp/smartdns.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("adguardhome", "tail -n 6000 /tmp/AdGuardHome.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("mosdns", "tail -n 6000 /tmp/mosdns.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("openclash", "tail -n 6000 /tmp/openclash.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("passwall", "tail -n 6000 /tmp/log/passwall.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("passwall2", "tail -n 6000 /tmp/log/passwall2.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("homeproxy", "tail -n 6000 /tmp/homeproxy.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("mihomo", "tail -n 6000 /tmp/mihomo.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("sing-box", "tail -n 6000 /tmp/sing-box.log 2>/dev/null", source, sizeof(source));
-    parse_named_source("logread-dns", "logread | grep -iE 'smartdns|adguardhome|mosdns|unbound|pdnsd|chinadns|openclash|passwall|mihomo|sing-box|homeproxy|appfilter' | tail -n 8000", source, sizeof(source));
+    parse_log_file_tail("smartdns", "/tmp/smartdns.log", source, sizeof(source));
+    parse_log_file_tail("adguardhome", "/tmp/AdGuardHome.log", source, sizeof(source));
+    parse_log_file_tail("mosdns", "/tmp/mosdns.log", source, sizeof(source));
+    parse_log_file_tail("openclash", "/tmp/openclash.log", source, sizeof(source));
+    parse_log_file_tail("passwall", "/tmp/log/passwall.log", source, sizeof(source));
+    parse_log_file_tail("passwall2", "/tmp/log/passwall2.log", source, sizeof(source));
+    parse_log_file_tail("homeproxy", "/tmp/homeproxy.log", source, sizeof(source));
+    parse_log_file_tail("mihomo", "/tmp/mihomo.log", source, sizeof(source));
+    parse_log_file_tail("sing-box", "/tmp/sing-box.log", source, sizeof(source));
+
+    if (lctx.saw_other_dns) {
+        append_source_label(source, sizeof(source), "logread-dns");
+    }
     if (source[0] == '\0') {
         snprintf(source, sizeof(source), "none");
     }
@@ -2700,20 +3173,53 @@ static void append_domains_and_apps(struct buffer *b) {
     buf_append(b, ",\"source\":\"domain-heuristic\",\"engine\":\"dashboard-core\",\"feature_version\":\"\",\"class_stats\":[]}");
 
     free(g_all_apps);
+    clear_hashes();
 }
 
+static void append_domains_and_apps(struct buffer *b)
+{
+    domains_lock();
+    time_t now = time(NULL);
+    if (!g_domains_cache || now < g_domains_cache_ts || (now - g_domains_cache_ts) >= 5) {
+        struct buffer snapshot;
+        buf_init(&snapshot);
+        build_domains_and_apps_locked(&snapshot);
+        free(g_domains_cache);
+        g_domains_cache = snapshot.data;
+        g_domains_cache_ts = now;
+    }
+    if (g_domains_cache) {
+        buf_append(b, g_domains_cache);
+    }
+    domains_unlock();
+}
+
+static char *g_databus_cache = NULL;
+static time_t g_databus_cache_ts = 0;
 
 static char *build_databus(void)
 {
+    databus_lock();
+    time_t now = time(NULL);
+    if (g_databus_cache && now == g_databus_cache_ts) {
+        char *copy = malloc(strlen(g_databus_cache) + 1);
+        if (copy) {
+            strcpy(copy, g_databus_cache);
+            databus_unlock();
+            return copy;
+        }
+    }
+
     struct buffer b;
     char iface[64];
+    char gateway[64];
 
-    get_default_iface(iface, sizeof(iface));
+    get_default_route(iface, sizeof(iface), gateway, sizeof(gateway));
     buf_init(&b);
 
     buf_append(&b, "{\"code\":0,\"timestamp\":");
-    buf_printf(&b, "%ld,", (long)time(NULL));
-    append_network_status(&b, iface);
+    buf_printf(&b, "%ld,", (long)now);
+    append_network_status(&b, iface, gateway);
     buf_append(&b, ",");
     append_system_status(&b);
     buf_append(&b, ",");
@@ -2723,6 +3229,14 @@ static char *build_databus(void)
     buf_append(&b, ",");
     append_devices(&b);
     buf_append(&b, "}");
+
+    free(g_databus_cache);
+    g_databus_cache = malloc(b.len + 1);
+    if (g_databus_cache) {
+        memcpy(g_databus_cache, b.data, b.len + 1);
+        g_databus_cache_ts = now;
+    }
+    databus_unlock();
 
     return b.data;
 }
@@ -2741,6 +3255,13 @@ static void send_response(int fd, int status, const char *status_text, const cha
 
 static void handle_client(int fd)
 {
+#ifndef _WIN32
+    struct timeval tv;
+    tv.tv_sec = 3;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
     char req[1024];
     ssize_t n = read(fd, req, sizeof(req) - 1);
     if (n <= 0) {

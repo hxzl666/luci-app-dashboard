@@ -1,7 +1,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=dashboard-core
-PKG_VERSION:=0.2.0
+DASHBOARD_ROOT_MK:=$(wildcard $(CURDIR)/../Makefile)
+PKG_VERSION:=$(if $(DASHBOARD_ROOT_MK),$(strip $(shell sed -n 's/^PKG_VERSION:=//p' $(DASHBOARD_ROOT_MK))),0.3.0)
 PKG_RELEASE:=1
 
 include $(INCLUDE_DIR)/package.mk
@@ -10,6 +11,7 @@ define Package/dashboard-core
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=Dashboard unified backend
+  DEPENDS:=+libpthread
 endef
 
 define Package/dashboard-core/description
@@ -24,7 +26,7 @@ endef
 define Build/Compile
 	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_LDFLAGS) \
 		-o $(PKG_BUILD_DIR)/dashboard-core \
-		$(PKG_BUILD_DIR)/dashboard_core.c
+		$(PKG_BUILD_DIR)/dashboard_core.c -lpthread
 endef
 
 define Package/dashboard-core/install

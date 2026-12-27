@@ -1,0 +1,80 @@
+{
+	"luci-app-dashboard": {
+		"description": "Grant read-only system/network telemetry and dashboard UCI access",
+		"read": {
+			"ubus": {
+				"iwinfo": [
+					"assoclist",
+					"devices",
+					"info"
+				],
+				"luci-rpc": [
+					"getDHCPLeases",
+					"getHostHints",
+					"getNetworkDevices",
+					"getWirelessDevices"
+				],
+				"network.device": [
+					"status"
+				],
+				"network.interface": [
+					"dump"
+				],
+				"network.wireless": [
+					"status"
+				],
+				"system": [
+					"board",
+					"info"
+				]
+			},
+			"file": {
+				"/proc/meminfo": [
+					"read"
+				],
+				"/proc/net/arp": [
+					"read"
+				],
+				"/proc/net/nf_conntrack": [
+					"read"
+				],
+				"/proc/net/route": [
+					"read"
+				],
+				"/proc/stat": [
+					"read"
+				],
+				"/proc/sys/net/netfilter/nf_conntrack_count": [
+					"read"
+				],
+				"/proc/uptime": [
+					"read"
+				],
+				"/sys/class/hwmon/hwmon*/temp*_input": [
+					"read"
+				],
+				"/sys/class/thermal/thermal_zone*/temp": [
+					"read"
+				],
+				"/tmp/dhcp.leases": [
+					"read"
+				],
+				"/usr/sbin/nft -j list counters table inet dashboard_acct": [
+					"exec"
+				],
+				"/usr/sbin/nlbw -c json -g mac -n": [
+					"exec"
+				]
+			},
+			"uci": [
+				"dashboard",
+				"nlbwmon"
+			]
+		},
+		"write": {
+			"uci": [
+				"dashboard"
+			]
+		}
+	}
+}

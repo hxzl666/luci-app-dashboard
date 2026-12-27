@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)"
+if [ -f "${SCRIPT_DIR}/Makefile" ]; then
+    PKG_VERSION_DEFAULT="$(sed -n 's/^PKG_VERSION:=//p' "${SCRIPT_DIR}/Makefile" | head -n 1 | tr -d '[:space:]')"
+fi
+PKG_VERSION_DEFAULT="${PKG_VERSION_DEFAULT:-0.3.0}"
 REPO="${REPO:-hxzl666/luci-app-dashboard}"
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-}"
@@ -13,11 +18,74 @@ if [ "$(id -u)" != "0" ]; then
     exit 1
 fi
 
-if [ "$VERSION" = "latest" ]; then
+if [ -n "${BASE_URL_OVERRIDE:-}" ]; then
+    BASE_URL="${BASE_URL_OVERRIDE%/}"
+elif [ "$VERSION" = "latest" ]; then
     BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
 fi
+
+PKG_MGR="opkg"
+if ! command -v opkg >/dev/null 2>&1 && command -v apk >/dev/null 2>&1; then
+    PKG_MGR="apk"
+fi
+
+compute_sha256() {
+    target_file="$1"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$target_file" | awk '{print tolower($1)}'
+    elif command -v openssl >/dev/null 2>&1; then
+        openssl dgst -sha256 "$target_file" | awk '{print tolower($NF)}'
+    else
+        echo "Missing SHA256 verifier: install sha256sum or openssl." >&2
+        exit 1
+    fi
+}
+
+lookup_expected_sha256() {
+    asset_name="$1"
+    sums_file="$2"
+    awk -v asset="$asset_name" '
+        NF >= 2 {
+            hash = tolower($1)
+            name = $2
+            sub(/^\*/, "", name)
+            sub(/^\.\//, "", name)
+            if (name == asset && hash ~ /^[0-9a-f]{64}$/) {
+                print hash
+                exit
+            }
+        }
+    ' "$sums_file"
+}
+
+verify_asset_sha256() {
+    asset_name="$1"
+    file_path="$2"
+    sums_file="${INSTALL_DIR}/SHA256SUMS"
+
+    if [ ! -s "$sums_file" ]; then
+        rm -f "$file_path"
+        echo "SHA256 verification failed: missing SHA256SUMS manifest." >&2
+        exit 1
+    fi
+
+    expected_hash="$(lookup_expected_sha256 "$asset_name" "$sums_file")"
+    if [ -z "$expected_hash" ]; then
+        rm -f "$file_path"
+        echo "SHA256 verification failed: ${asset_name} not found in SHA256SUMS." >&2
+        exit 1
+    fi
+
+    actual_hash="$(compute_sha256 "$file_path")"
+    if [ "$actual_hash" != "$expected_hash" ]; then
+        rm -f "$file_path"
+        echo "SHA256 mismatch for ${asset_name}: expected ${expected_hash}, got ${actual_hash}" >&2
+        exit 1
+    fi
+    echo "SHA256 verified: ${asset_name} (${actual_hash})"
+}
 
 download() {
     url="$1"
@@ -25,31 +93,44 @@ download() {
     allow_fail="${3:-0}"
     rm -f "$dest"
 
-    if command -v curl >/dev/null 2>&1; then
-        if ! curl -fL --connect-timeout 15 --retry 2 -o "$dest" "$url"; then
-            rm -f "$dest"
-            [ "$allow_fail" = "1" ] && return 1
-            echo "Download failed: $url" >&2
-            exit 1
-        fi
-    elif command -v wget >/dev/null 2>&1; then
-        if ! wget -T 30 -O "$dest" "$url"; then
-            rm -f "$dest"
-            [ "$allow_fail" = "1" ] && return 1
-            echo "Download failed: $url" >&2
-            exit 1
-        fi
-    elif command -v uclient-fetch >/dev/null 2>&1; then
-        if ! uclient-fetch -O "$dest" "$url"; then
-            rm -f "$dest"
-            [ "$allow_fail" = "1" ] && return 1
-            echo "Download failed: $url" >&2
-            exit 1
-        fi
-    else
-        echo "Missing downloader: install curl, wget, or uclient-fetch." >&2
-        exit 1
-    fi
+    case "$url" in
+        file://*)
+            src_path="${url#file://}"
+            if ! cp -f "$src_path" "$dest" 2>/dev/null; then
+                rm -f "$dest"
+                [ "$allow_fail" = "1" ] && return 1
+                echo "Download failed: $url" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            if command -v curl >/dev/null 2>&1; then
+                if ! curl -fL --connect-timeout 15 --retry 2 -o "$dest" "$url"; then
+                    rm -f "$dest"
+                    [ "$allow_fail" = "1" ] && return 1
+                    echo "Download failed: $url" >&2
+                    exit 1
+                fi
+            elif command -v wget >/dev/null 2>&1; then
+                if ! wget -T 30 -O "$dest" "$url"; then
+                    rm -f "$dest"
+                    [ "$allow_fail" = "1" ] && return 1
+                    echo "Download failed: $url" >&2
+                    exit 1
+                fi
+            elif command -v uclient-fetch >/dev/null 2>&1; then
+                if ! uclient-fetch -O "$dest" "$url"; then
+                    rm -f "$dest"
+                    [ "$allow_fail" = "1" ] && return 1
+                    echo "Download failed: $url" >&2
+                    exit 1
+                fi
+            else
+                echo "Missing downloader: install curl, wget, or uclient-fetch." >&2
+                exit 1
+            fi
+            ;;
+    esac
 
     if [ ! -s "$dest" ]; then
         rm -f "$dest"
@@ -59,82 +140,81 @@ download() {
     fi
 }
 
-opkg_install() {
-    if ! opkg install --force-reinstall "$@"; then
-        opkg install "$@"
+download_verified() {
+    asset_name="$1"
+    dest_path="$2"
+    allow_fail="${3:-0}"
+
+    if [ "$allow_fail" = "1" ]; then
+        expected_check="$(lookup_expected_sha256 "$asset_name" "${INSTALL_DIR}/SHA256SUMS")"
+        if [ -z "$expected_check" ]; then
+            return 1
+        fi
+    fi
+
+    if ! download "${BASE_URL}/${asset_name}" "$dest_path" "$allow_fail"; then
+        return 1
+    fi
+    verify_asset_sha256 "$asset_name" "$dest_path"
+}
+
+apk_add_local() {
+    if apk add --no-network --allow-untrusted --force-non-repository "$@"; then
+        return 0
+    fi
+    if apk add --allow-untrusted --force-non-repository "$@"; then
+        return 0
+    fi
+    apk add --allow-untrusted "$@"
+}
+
+pkg_install() {
+    if [ "$PKG_MGR" = "apk" ]; then
+        apk_add_local "$@"
+    else
+        if ! opkg install --force-reinstall "$@"; then
+            opkg install "$@"
+        fi
     fi
 }
 
-install_lua_runtime_dependency() {
-    if opkg status luci-lua-runtime 2>/dev/null | grep -q "Status: install ok installed"; then
-        echo "Dependency luci-lua-runtime is already installed."
+install_luci_compat_dependencies() {
+    if [ "$PKG_MGR" = "apk" ]; then
+        echo "Checking LuCI Lua compatibility dependencies via apk..."
+        apk update || true
+        apk add luci-lua-runtime luci-compat || {
+            echo "Error: failed to install luci-lua-runtime / luci-compat via apk." >&2
+            exit 1
+        }
+        return 0
+    fi
+
+    need_update=0
+    for dep in luci-lua-runtime luci-compat; do
+        if ! opkg status "$dep" 2>/dev/null | grep -q "Status: install ok installed"; then
+            need_update=1
+        fi
+    done
+
+    if [ "$need_update" = "0" ]; then
+        echo "Dependencies luci-lua-runtime and luci-compat are already installed."
         return 0
     fi
 
     echo "Updating opkg package database..."
     opkg update || true
 
-    echo "Installing dependency: luci-lua-runtime..."
-    if opkg install luci-lua-runtime; then
-        echo "Successfully installed luci-lua-runtime."
-        return 0
-    fi
-
-    echo "opkg install failed. Attempting to locate and download luci-lua-runtime..."
-
-    pkg_file=""
-    for list_file in /var/opkg-lists/*; do
-        if [ -f "$list_file" ]; then
-            pkg_file=$(awk '/Package: luci-lua-runtime/{flag=1;next}/Package:/{flag=0}flag && /Filename:/{print $2;exit}' "$list_file")
-            [ -n "$pkg_file" ] && break
+    for dep in luci-lua-runtime luci-compat; do
+        if opkg status "$dep" 2>/dev/null | grep -q "Status: install ok installed"; then
+            continue
+        fi
+        echo "Installing dependency: ${dep}..."
+        if ! opkg install "$dep"; then
+            echo "Error: failed to install required dependency '${dep}'." >&2
+            echo "Please run: opkg update && opkg install luci-lua-runtime luci-compat" >&2
+            exit 1
         fi
     done
-
-    arch_val="$(detect_arch)"
-    version_val="21.02.0"
-    if [ -f /etc/openwrt_release ]; then
-        . /etc/openwrt_release
-        version_val="${DISTRIB_RELEASE:-21.02.0}"
-    fi
-
-    download_success=0
-    if [ -n "$pkg_file" ] && [ -n "$arch_val" ]; then
-        feed_url=""
-        if [ -f /etc/opkg/distfeeds.conf ]; then
-            feed_url=$(grep -E 'src/gz.*luci' /etc/opkg/distfeeds.conf | head -n 1 | awk '{print $3}')
-        fi
-        [ -z "$feed_url" ] && feed_url="https://downloads.openwrt.org/releases/${version_val}/packages/${arch_val}/luci"
-
-        for base_url in "$feed_url" "$(echo "$feed_url" | sed 's/downloads.openwrt.org/archive.openwrt.org/g')" "https://mirrors.ustc.edu.cn/openwrt/releases/${version_val}/packages/${arch_val}/luci"; do
-            base_url=$(echo "$base_url" | sed 's/\/$//')
-            full_url="${base_url}/${pkg_file}"
-            echo "Trying to download: $full_url"
-            if download "$full_url" "${INSTALL_DIR}/luci-lua-runtime.ipk" 1; then
-                echo "Successfully downloaded luci-lua-runtime.ipk"
-                if opkg install "${INSTALL_DIR}/luci-lua-runtime.ipk"; then
-                    download_success=1
-                    break
-                fi
-            fi
-        done
-    fi
-
-    if [ "$download_success" = "0" ]; then
-        major_ver=$(echo "$version_val" | cut -d. -f1)
-        if [ "$major_ver" -ge 21 ] 2>/dev/null || [ "${DISTRIB_RELEASE:-}" = "SNAPSHOT" ]; then
-            echo "============================================="
-            echo "错误：无法自动安装或下载依赖项 'luci-lua-runtime'！"
-            echo "您的 OpenWrt 版本是 ${version_val}，此版本需要该依赖才能运行 LuCI 插件。"
-            echo "请尝试以下解决方法："
-            echo "1. 确保您的路由器已连接互联网，然后手动执行：opkg update && opkg install luci-lua-runtime"
-            echo "2. 如果您的路由器无法联网，请在电脑上访问下载对应版本的 luci-lua-runtime.ipk，"
-            echo "   然后将其上传到路由器，并执行：opkg install luci-lua-runtime"
-            echo "============================================="
-            exit 1
-        else
-            echo "Warning: Failed to install luci-lua-runtime. Legacy OpenWrt detected, proceeding anyway..."
-        fi
-    fi
 }
 
 detect_arch() {
@@ -143,8 +223,14 @@ detect_arch() {
         return
     fi
 
-    if command -v opkg >/dev/null 2>&1; then
+    if [ "$PKG_MGR" = "opkg" ] && command -v opkg >/dev/null 2>&1; then
         arch="$(opkg print-architecture 2>/dev/null | awk '$2 != "all" { value=$2 } END { print value }')"
+        if [ -n "$arch" ]; then
+            printf '%s\n' "$arch"
+            return
+        fi
+    elif [ "$PKG_MGR" = "apk" ] && command -v apk >/dev/null 2>&1; then
+        arch="$(apk --print-arch 2>/dev/null || true)"
         if [ -n "$arch" ]; then
             printf '%s\n' "$arch"
             return
@@ -204,8 +290,10 @@ detect_arch_candidates() {
     printf '%s\n' "$candidates" | tr ' ' '\n'
 }
 
-write_service() {
-    cat > "$CORE_SERVICE" <<EOF
+write_service_file() {
+    target_service="$1"
+    mkdir -p "$(dirname "$target_service")"
+    cat > "$target_service" <<EOF
 #!/bin/sh /etc/rc.common
 
 START=90
@@ -213,18 +301,76 @@ STOP=10
 USE_PROCD=1
 
 start_service() {
-    procd_open_instance
-    procd_set_param command $CORE_BIN --listen $CORE_LISTEN
-    procd_set_param respawn 3600 5 0
-    procd_set_param stdout 1
-    procd_set_param stderr 1
-    procd_close_instance
+	procd_open_instance
+	procd_set_param command $CORE_BIN --listen $CORE_LISTEN
+	procd_set_param respawn 3600 5 5
+	procd_set_param limits core="0 0" nofile="1024 1024" as="134217728 134217728"
+	procd_set_param nice 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
 }
 EOF
-    chmod 755 "$CORE_SERVICE"
+    chmod 755 "$target_service"
+}
+
+write_service() {
+    write_service_file "$CORE_SERVICE"
+}
+
+install_apk_with_repacked_core() {
+    raw_core_path="$1"
+    app_pkg_path="$2"
+    i18n_pkg_path="$3"
+
+    host_apk_arch="$(apk --print-arch 2>/dev/null | tr -d '[:space:]' || true)"
+    if [ -z "$host_apk_arch" ]; then
+        host_apk_arch="$ARCH"
+    fi
+    if [ -z "$host_apk_arch" ]; then
+        echo "Error: cannot determine target apk architecture ('apk --print-arch' returned empty)." >&2
+        echo "Aborted before writing ${CORE_BIN} or ${CORE_SERVICE} (no partial installation)." >&2
+        exit 1
+    fi
+
+    stage_root="${INSTALL_DIR}/apk-core-stage"
+    local_core_apk="${INSTALL_DIR}/dashboard-core-local-${host_apk_arch}.apk"
+    rm -rf "$stage_root" "$local_core_apk"
+    mkdir -p "$(dirname "${stage_root}${CORE_BIN}")" "$(dirname "${stage_root}${CORE_SERVICE}")"
+
+    cp -f "$raw_core_path" "${stage_root}${CORE_BIN}"
+    chmod 755 "${stage_root}${CORE_BIN}"
+    write_service_file "${stage_root}${CORE_SERVICE}"
+
+    echo "Repacking verified ${CORE_ASSET} into local dashboard-core apk (arch: ${host_apk_arch})..."
+    if ! apk mkpkg \
+        --info "name:dashboard-core" \
+        --info "version:${PKG_VERSION_DEFAULT}-r1" \
+        --info "arch:${host_apk_arch}" \
+        --info "description:Local telemetry collector for luci-app-dashboard (repacked from ${CORE_ASSET})" \
+        --files "$stage_root" \
+        --output "$local_core_apk" 2>/dev/null || [ ! -s "$local_core_apk" ]; then
+        echo "Error: failed to build local dashboard-core apk via 'apk mkpkg' for '${host_apk_arch}'." >&2
+        echo "${APP_ASSET} declares hard dependency 'dashboard-core'; installation aborted cleanly without modifying ${CORE_BIN} or ${CORE_SERVICE} (no partial installation)." >&2
+        echo "Hint: set DASHBOARD_CORE_ARCH to a matching release apk architecture or build with your target OpenWrt 25.x SDK." >&2
+        exit 1
+    fi
+
+    echo "Installing local repacked dashboard-core + LuCI apk bundle atomically..."
+    if ! apk_add_local "$local_core_apk" "$app_pkg_path" "$i18n_pkg_path"; then
+        echo "Error: apk failed to install repacked dashboard-core and ${APP_ASSET}." >&2
+        echo "Aborted cleanly without half-installed binary or init service." >&2
+        exit 1
+    fi
+
+    if [ ! -x "$CORE_BIN" ]; then
+        echo "Error: apk completed without installing ${CORE_BIN}; check apk world/dependency constraints." >&2
+        exit 1
+    fi
 }
 
 cleanup_legacy_kmod() {
+    [ "$PKG_MGR" = "opkg" ] || return 0
     legacy_pkg="kmod-dashboard-monitor"
     info_dir="/usr/lib/opkg/info"
     postinst="${info_dir}/${legacy_pkg}.postinst"
@@ -239,11 +385,9 @@ cleanup_legacy_kmod() {
 
 ARCH=""
 CORE_ASSET=""
-CORE_IPK_ASSET=""
-CORE_IPK_FILE=""
 CORE_MODE=""
 
-echo "Using release: ${VERSION}"
+echo "Using release: ${VERSION} (default schema ${PKG_VERSION_DEFAULT}, pkg manager: ${PKG_MGR})"
 
 if [ -z "$INSTALL_DIR" ]; then
     INSTALL_DIR=$(mktemp -d "${TMPDIR:-/tmp}/luci-app-dashboard-install.XXXXXXXXXX") || {
@@ -256,35 +400,52 @@ else
     mkdir -p "$INSTALL_DIR"
 fi
 
-download "${BASE_URL}/luci-app-dashboard.ipk" "${INSTALL_DIR}/luci-app-dashboard.ipk"
-download "${BASE_URL}/luci-i18n-dashboard-zh-cn.ipk" "${INSTALL_DIR}/luci-i18n-dashboard-zh-cn.ipk"
+echo "Downloading SHA256SUMS manifest..."
+download "${BASE_URL}/SHA256SUMS" "${INSTALL_DIR}/SHA256SUMS"
+if ! awk 'NF >= 2 && tolower($1) ~ /^[0-9a-f]{64}$/ { ok=1 } END { exit(ok ? 0 : 1) }' "${INSTALL_DIR}/SHA256SUMS"; then
+    echo "Invalid SHA256SUMS format downloaded from ${BASE_URL}/SHA256SUMS" >&2
+    exit 1
+fi
+
+if [ "$PKG_MGR" = "apk" ]; then
+    APP_ASSET="luci-app-dashboard-25.12.apk"
+    I18N_ASSET="luci-i18n-dashboard-zh-cn-25.12.apk"
+    PKG_EXT="apk"
+    PKG_SUFFIX="-25.12"
+else
+    APP_ASSET="luci-app-dashboard.ipk"
+    I18N_ASSET="luci-i18n-dashboard-zh-cn.ipk"
+    PKG_EXT="ipk"
+    PKG_SUFFIX=""
+fi
+
+download_verified "$APP_ASSET" "${INSTALL_DIR}/${APP_ASSET}"
+download_verified "$I18N_ASSET" "${INSTALL_DIR}/${I18N_ASSET}"
 
 cleanup_legacy_kmod
-install_lua_runtime_dependency
+install_luci_compat_dependencies
 
 CANDIDATE_ARCHES="$(detect_arch_candidates)"
 echo "Backend architecture candidates: $(printf '%s' "$CANDIDATE_ARCHES" | tr '\n' ' ')"
 
 for candidate in $CANDIDATE_ARCHES; do
-    candidate_ipk_asset="dashboard-core-${candidate}.ipk"
-    candidate_ipk_file="${INSTALL_DIR}/${candidate_ipk_asset}"
-    if download "${BASE_URL}/${candidate_ipk_asset}" "${candidate_ipk_file}" 1; then
-        echo "Using backend package asset: ${candidate_ipk_asset}"
-        if opkg_install "${candidate_ipk_file}"; then
+    candidate_pkg_asset="dashboard-core-${candidate}${PKG_SUFFIX}.${PKG_EXT}"
+    candidate_pkg_file="${INSTALL_DIR}/${candidate_pkg_asset}"
+    if download_verified "$candidate_pkg_asset" "$candidate_pkg_file" 1; then
+        echo "Using backend package asset: ${candidate_pkg_asset}"
+        if pkg_install "$candidate_pkg_file"; then
             ARCH="$candidate"
-            CORE_IPK_ASSET="$candidate_ipk_asset"
-            CORE_IPK_FILE="$candidate_ipk_file"
-            CORE_MODE="ipk"
+            CORE_MODE="pkg"
             break
         fi
-        echo "Backend package ${candidate_ipk_asset} is not compatible, trying next candidate." >&2
+        echo "Backend package ${candidate_pkg_asset} is not compatible, trying next candidate." >&2
     fi
 done
 
 for candidate in $CANDIDATE_ARCHES; do
-    [ "$CORE_MODE" = "ipk" ] && break
-    candidate_asset="dashboard-core-${candidate}"
-    if download "${BASE_URL}/${candidate_asset}" "${INSTALL_DIR}/${candidate_asset}" 1; then
+    [ "$CORE_MODE" = "pkg" ] && break
+    candidate_asset="dashboard-core-${candidate}${PKG_SUFFIX}"
+    if download_verified "$candidate_asset" "${INSTALL_DIR}/${candidate_asset}" 1; then
         ARCH="$candidate"
         CORE_ASSET="$candidate_asset"
         CORE_MODE="binary"
@@ -292,20 +453,26 @@ for candidate in $CANDIDATE_ARCHES; do
     fi
 done
 
-if [ -z "$CORE_MODE" ] && download "${BASE_URL}/dashboard-core.ipk" "${INSTALL_DIR}/dashboard-core.ipk" 1; then
-    echo "Using legacy backend package asset: dashboard-core.ipk"
-    if opkg_install "${INSTALL_DIR}/dashboard-core.ipk"; then
-        CORE_MODE="ipk"
-    else
-        echo "Legacy backend package is not compatible with this device architecture." >&2
-    fi
-fi
-
 if [ "$CORE_MODE" = "binary" ]; then
-    echo "Using backend architecture: ${ARCH}"
-    cp -f "${INSTALL_DIR}/${CORE_ASSET}" "$CORE_BIN"
-    chmod 755 "$CORE_BIN"
-elif [ "$CORE_MODE" = "ipk" ]; then
+    echo "Using backend architecture (binary fallback): ${ARCH}"
+    if [ "$PKG_MGR" = "apk" ]; then
+        install_apk_with_repacked_core \
+            "${INSTALL_DIR}/${CORE_ASSET}" \
+            "${INSTALL_DIR}/${APP_ASSET}" \
+            "${INSTALL_DIR}/${I18N_ASSET}"
+    else
+        echo "Installing packages with --force-depends (binary-mode backend)..."
+        if ! opkg install --force-reinstall --force-depends "${INSTALL_DIR}/${APP_ASSET}" "${INSTALL_DIR}/${I18N_ASSET}"; then
+            if ! opkg install --force-depends "${INSTALL_DIR}/${APP_ASSET}" "${INSTALL_DIR}/${I18N_ASSET}"; then
+                echo "Error: opkg failed to install ${APP_ASSET}. Aborted before writing ${CORE_BIN} (no partial installation)." >&2
+                exit 1
+            fi
+        fi
+        cp -f "${INSTALL_DIR}/${CORE_ASSET}" "$CORE_BIN"
+        chmod 755 "$CORE_BIN"
+    fi
+elif [ "$CORE_MODE" = "pkg" ]; then
+    pkg_install "${INSTALL_DIR}/${APP_ASSET}" "${INSTALL_DIR}/${I18N_ASSET}"
     chmod 755 "$CORE_BIN" 2>/dev/null || true
 else
     echo "No compatible dashboard-core asset found for candidates: ${CANDIDATE_ARCHES}" >&2
@@ -317,15 +484,9 @@ write_service
 "$CORE_SERVICE" enable
 "$CORE_SERVICE" restart
 
-if [ "$CORE_MODE" = "binary" ]; then
-    echo "Installing packages with --force-depends (binary-mode backend)..."
-    if ! opkg install --force-reinstall --force-depends "${INSTALL_DIR}/luci-app-dashboard.ipk" "${INSTALL_DIR}/luci-i18n-dashboard-zh-cn.ipk"; then
-        opkg install --force-depends "${INSTALL_DIR}/luci-app-dashboard.ipk" "${INSTALL_DIR}/luci-i18n-dashboard-zh-cn.ipk"
-    fi
-else
-    opkg_install "${INSTALL_DIR}/luci-app-dashboard.ipk" "${INSTALL_DIR}/luci-i18n-dashboard-zh-cn.ipk"
+if command -v /etc/init.d/rpcd >/dev/null 2>&1 || [ -x /etc/init.d/rpcd ]; then
+    /etc/init.d/rpcd reload 2>/dev/null || true
 fi
-"$CORE_SERVICE" restart
 
 rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null || true
 
