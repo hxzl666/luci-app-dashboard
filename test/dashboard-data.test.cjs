@@ -568,6 +568,7 @@ if [ "\${1:-}" = "mkpkg" ]; then
     [ "$name_val" = "dashboard-core" ] || exit 2
     [ "$arch_val" = "aarch64_cortex-a72" ] || exit 3
     [ -x "$files_dir${targetRoot}/usr/bin/dashboard-core" ] || exit 4
+    [ -x "$files_dir${targetRoot}/etc/init.d/dashboard-core" ] || exit 4
     tar -czf "$out" -C "$files_dir" .
     exit 0
 fi
@@ -581,6 +582,7 @@ if [ "\${1:-}" = "add" ]; then
     has_non_repo=0
     core_tar=""
     has_app=0
+    has_i18n=0
     while [ "$#" -gt 0 ]; do
         case "$1" in
             --no-network) has_no_net=1 ;;
@@ -588,12 +590,19 @@ if [ "\${1:-}" = "add" ]; then
             --force-non-repository) has_non_repo=1 ;;
             *dashboard-core-local-aarch64_cortex-a72.apk) core_tar="$1" ;;
             *luci-app-dashboard-25.12.apk) has_app=1 ;;
+            *luci-i18n-dashboard-zh-cn-25.12.apk) has_i18n=1 ;;
         esac
         shift
     done
     [ "$has_no_net" = "1" ] && [ "$has_untrusted" = "1" ] && [ "$has_non_repo" = "1" ] || exit 5
-    [ -n "$core_tar" ] && [ "$has_app" = "1" ] || exit 6
-    tar -xzf "$core_tar" -C /
+    [ -n "$core_tar" ] && [ "$has_app" = "1" ] && [ "$has_i18n" = "1" ] || exit 6
+    unpack_dir="${installWorkDir}/apk-unpack-$$"
+    rm -rf "$unpack_dir"
+    mkdir -p "$unpack_dir"
+    tar -xzf "$core_tar" -C "$unpack_dir"
+    [ -d "$unpack_dir${targetRoot}" ] || exit 7
+    cp -a "$unpack_dir${targetRoot}/." "${targetRoot}/"
+    rm -rf "$unpack_dir"
     exit 0
 fi
 exit 9
@@ -603,7 +612,8 @@ exit 9
         const coreSvcTarget = path.join(targetRoot, 'etc/init.d/dashboard-core');
 
         const runSnippet = (extraEnv) => execFileSync('/bin/sh', ['-e', '-u', '-c', `
-PATH="${fakeBinDir}:$PATH"
+PATH="${fakeBinDir}:\${PATH:-/usr/bin:/bin}"
+export PATH
 PKG_MGR="apk"
 PKG_VERSION_DEFAULT="0.3.0"
 ARCH="aarch64"
