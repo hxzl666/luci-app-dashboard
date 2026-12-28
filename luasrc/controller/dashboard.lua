@@ -13,7 +13,7 @@ local _ = require "luci.i18n".translate
 
 local M = {}
 
-local DASHBOARD_VERSION = "0.3.0"
+local DASHBOARD_VERSION = "0.3.1"
 local DASHBOARD_CORE_HOST = "127.0.0.1"
 local DASHBOARD_CORE_PORT = 19090
 local DATABUS_CACHE_FILE = "/tmp/luci-dashboard-databus.json"
@@ -206,18 +206,30 @@ local function run_fixed_command(key, ttl_sec, timeout_sec)
 end
 
 local function check_session()
-    local sdat, sid
-    for _, key in ipairs({ "sysauth_https", "sysauth_http", "sysauth" }) do
-        sid = trim(http.getcookie(key) or "")
+    -- Prefer the already-authenticated ucode LuCI dispatcher context.
+    local ok_disp, disp = pcall(require, "luci.dispatcher")
+    if ok_disp and type(disp) == "table" and type(disp.context) == "table" then
+        local ctx = disp.context
+        if type(ctx.authtoken) == "string" and #ctx.authtoken >= 16 then
+            return trim(ctx.authsession or "context"), {
+                token = ctx.authtoken,
+                username = trim(ctx.authuser or ""),
+            }
+        end
+    end
+    local https = trim(http.getenv("HTTPS") or ""):lower()
+    local keys = (https == "on" or https == "1")
+        and { "sysauth_https", "sysauth_http", "sysauth" }
+        or { "sysauth_http", "sysauth_https", "sysauth" }
+    for _, key in ipairs(keys) do
+        local sid = trim(http.getcookie(key) or "")
         if sid ~= "" and sid:match("^[%w_%-]+$") then
             local ok, resp = pcall(util.ubus, "session", "get", { ubus_rpc_session = sid })
-            sdat = ok and resp or nil
+            local sdat = ok and resp or nil
             if type(sdat) == "table" and
                 type(sdat.values) == "table" and
                 type(sdat.values.token) == "string" and
-                #sdat.values.token >= 16 and
-                type(sdat.values.username) == "string" and
-                sdat.values.username ~= "" then
+                #sdat.values.token >= 16 then
                 return sid, sdat.values
             end
         end
@@ -230,7 +242,11 @@ local function extract_url_host(url)
     if raw == "" then
         return nil
     end
-    return raw:match("^https?://([^/%?#]+)")
+    local hostport = raw:match("^https?://([^/%?#]+)")
+    if hostport then
+        hostport = hostport:gsub(":80$", ""):gsub(":443$", "")
+    end
+    return hostport
 end
 
 local function verify_csrf_and_origin(session_values, require_token)
@@ -262,7 +278,7 @@ local function verify_csrf_and_origin(session_values, require_token)
         return true, nil
     end
 
-    local host = trim(http.getenv("HTTP_HOST") or ""):lower()
+    local host = trim(http.getenv("HTTP_HOST") or ""):lower():gsub(":80$", ""):gsub(":443$", "")
     local referer = trim(http.getenv("HTTP_REFERER") or "")
     local same_origin_proven = (sec_fetch_site == "same-origin")
 
@@ -289,8 +305,9 @@ local function verify_csrf_and_origin(session_values, require_token)
         return true, nil
     end
 
-    -- 只读 GET 接口：必须携带有效 LuCI CSRF Token 或通过同源 Origin/Referer/Sec-Fetch-Site 校验
-    if token_ok or same_origin_proven then
+    -- 只读 GET：会话已鉴权且非 cross-site/异源 Origin 时放行；
+    -- 局域网 HTTP 常无 Sec-Fetch-Site/Origin，不能因此误杀。写接口仍强制 token。
+    if token_ok or same_origin_proven or (origin == "" and referer == "" and sec_fetch_site == "") then
         return true, nil
     end
 
@@ -1053,6 +1070,131 @@ local function build_oaf_status_data()
     }
 end
 
+-- dashboard-core 不可用时的 Lua 降级 databus：页面仍可用（设备/配置由 enrich 补齐），
+-- 明确标记 degraded，不冒充 core 数据。
+local function read_first_line(path)
+    local fp = io.open(path, "r")
+    if not fp then return "" end
+    local line = fp:read("*l") or ""
+    fp:close()
+    return trim(line)
+end
+
+local function build_fallback_databus()
+    local uptime = tonumber((read_first_line("/proc/uptime"):match("^(%S+)"))) or 0
+    local mem_total, mem_avail = 0, 0
+    local fp = io.open("/proc/meminfo", "r")
+    if fp then
+        for line in fp:lines() do
+            local v = line:match("^MemTotal:%s*(%d+)")
+            if v then mem_total = tonumber(v) or 0 end
+            v = line:match("^MemAvailable:%s*(%d+)")
+            if v then mem_avail = tonumber(v) or 0 end
+        end
+        fp:close()
+    end
+    local mem_usage = 0
+    if mem_total > 0 then
+        mem_usage = math.max(0, math.min(100, math.floor((mem_total - mem_avail) * 100 / mem_total + 0.5)))
+    end
+
+    local rx_bytes, tx_bytes, iface = 0, 0, ""
+    fp = io.open("/proc/net/dev", "r")
+    if fp then
+        for line in fp:lines() do
+            local name, rest = line:match("^%s*([^:]+):%s*(.+)$")
+            if name and name ~= "lo" then
+                local fields = {}
+                for f in rest:gmatch("%S+") do fields[#fields + 1] = tonumber(f) or 0 end
+                if #fields >= 9 and (fields[1] + fields[9]) > (rx_bytes + tx_bytes) then
+                    iface, rx_bytes, tx_bytes = name, fields[1], fields[9]
+                end
+            end
+        end
+        fp:close()
+    end
+
+    local wan_ip, wan_gw, lan_ip, dns_list = "", "", "", {}
+    local ok, dump = pcall(util.ubus, "network.interface", "dump", {})
+    if ok and type(dump) == "table" and type(dump.interface) == "table" then
+        for _, itf in ipairs(dump.interface) do
+            local addr = ""
+            if type(itf["ipv4-address"]) == "table" and type(itf["ipv4-address"][1]) == "table" then
+                addr = trim(itf["ipv4-address"][1].address or "")
+            end
+            if itf.interface == "wan" and addr ~= "" then
+                wan_ip = addr
+                if type(itf.route) == "table" then
+                    for _, r in ipairs(itf.route) do
+                        if r.target == "0.0.0.0" and r.nexthop then wan_gw = trim(r.nexthop) end
+                    end
+                end
+                if type(itf["dns-server"]) == "table" then dns_list = itf["dns-server"] end
+            elseif itf.interface == "lan" and addr ~= "" then
+                lan_ip = addr
+            end
+        end
+    end
+
+    local hostname, model, firmware = "", "", ""
+    local ok2, board = pcall(util.ubus, "system", "board", {})
+    if ok2 and type(board) == "table" then
+        hostname = trim(board.hostname or "")
+        model = trim(board.model or "")
+        if type(board.release) == "table" then
+            firmware = trim((board.release.distribution or "") .. " " .. (board.release.version or ""))
+        end
+    end
+    if hostname == "" then hostname = read_first_line("/proc/sys/kernel/hostname") end
+
+    return {
+        code = 0,
+        timestamp = os.time(),
+        degraded = true,
+        degraded_reason = "dashboard-core unavailable, Lua fallback databus",
+        status = {
+            online = wan_ip ~= "",
+            internet = wan_ip ~= "" and "up" or "down",
+            online_reason = "lua-fallback",
+            link_up = wan_ip ~= "",
+            route_ready = wan_gw ~= "",
+            probe_ok = false,
+            conn_count = tonumber(read_first_line("/proc/sys/net/netfilter/nf_conntrack_count")) or 0,
+        },
+        network_status = {
+            internet = wan_ip ~= "" and 0 or 1,
+            online_reason = "lua-fallback",
+            interface = iface,
+            network_uptime_raw = math.floor(uptime),
+            lan = { ip = lan_ip, dns = dns_list },
+            wan = { ip = wan_ip, gateway = wan_gw, dns = dns_list },
+        },
+        system_status = {
+            hostname = hostname,
+            model = model,
+            firmware = firmware,
+            kernel = read_first_line("/proc/sys/kernel/osrelease"),
+            has_temp = false,
+            systime_raw = os.time(),
+            uptime_raw = math.floor(uptime),
+            cpuUsage = 0,
+            memUsage = mem_usage,
+        },
+        interface_traffic = {
+            interface = iface,
+            rx_bytes = rx_bytes,
+            tx_bytes = tx_bytes,
+            sampled_at = os.time(),
+            source = "lua-fallback",
+            history = { slots = 80, items = {} },
+        },
+        domains = { source = "none", realtime_source = "none", top = {}, recent = {}, realtime = {} },
+        realtime_urls = { source = "none", total = 0, list = {} },
+        online_apps = { total = 0, list = {}, source = "none" },
+        devices = { total = 0, active = 0, list = {} },
+    }
+end
+
 local function enrich_databus(data)
     ensure_temperature_info(data.system_status)
 
@@ -1197,7 +1339,7 @@ end
 local function get_enriched_databus()
     local data = fetch_dashboard_core_databus()
     if not data then
-        return nil, dashboard_core_error()
+        data = build_fallback_databus()
     end
     return enrich_databus(data), nil
 end

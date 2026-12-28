@@ -688,6 +688,7 @@
         'probe-ok': '连接正常',
         'online': '已联网',
         'offline': '已断网',
+        'lua-fallback': '降级数据（core 未运行）',
     };
 
     function renderNetworkSection(databus) {
@@ -1271,6 +1272,15 @@
 
     function renderAllFromDatabus(databus) {
         latestDatabus = databus;
+        const degradedBanner = document.getElementById('oaf-degraded-banner');
+        if (degradedBanner) {
+            if (databus && databus.degraded) {
+                degradedBanner.textContent = 'dashboard-core 未运行，已降级为 Lua 数据（部分指标不可用）';
+                degradedBanner.classList.remove('hidden');
+            } else if (!databus || !databus.oaf_status || !databus.oaf_status.message) {
+                degradedBanner.classList.add('hidden');
+            }
+        }
 
         if (databus && databus.config && typeof normalizeDashboardConfig === 'function' && !configSavePending) {
             const normalized = normalizeDashboardConfig(databus.config);
@@ -1326,7 +1336,7 @@
             console.error('[Dashboard] /databus request failed:', err && err.message ? err.message : err);
             if (!latestDatabus) {
                 setText('internet-status-text', '数据不可用');
-                setText('internet-status-desc', '无法连接仪表盘后端 API');
+                setText('internet-status-desc', '无法连接仪表盘后端 API' + (/^HTTP \d+$/.test(String((err && err.message) || '')) ? ': ' + err.message : ''));
             }
         } finally {
             pollInFlight = false;

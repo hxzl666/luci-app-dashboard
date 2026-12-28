@@ -5,13 +5,19 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)"
 if [ -f "${SCRIPT_DIR}/Makefile" ]; then
     PKG_VERSION_DEFAULT="$(sed -n 's/^PKG_VERSION:=//p' "${SCRIPT_DIR}/Makefile" | head -n 1 | tr -d '[:space:]')"
 fi
-PKG_VERSION_DEFAULT="${PKG_VERSION_DEFAULT:-0.3.0}"
+PKG_VERSION_DEFAULT="${PKG_VERSION_DEFAULT:-0.3.1}"
 REPO="${REPO:-hxzl666/luci-app-dashboard}"
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-}"
 CORE_BIN="/usr/bin/dashboard-core"
 CORE_SERVICE="/etc/init.d/dashboard-core"
 CORE_LISTEN="${CORE_LISTEN:-127.0.0.1:19090}"
+case "$CORE_LISTEN" in
+    *[!A-Za-z0-9.:_-]*|*:*:*|*:|*::*)
+        echo "Invalid CORE_LISTEN: $CORE_LISTEN (expected host:port)" >&2
+        exit 1
+        ;;
+esac
 
 if [ "$(id -u)" != "0" ]; then
     echo "This installer must run as root." >&2
@@ -304,7 +310,7 @@ start_service() {
 	procd_open_instance
 	procd_set_param command $CORE_BIN --listen $CORE_LISTEN
 	procd_set_param respawn 3600 5 5
-	procd_set_param limits core="0 0" nofile="1024 1024" as="134217728 134217728"
+	procd_set_param limits core="0 0" nofile="1024 1024"
 	procd_set_param nice 5
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -483,6 +489,31 @@ fi
 write_service
 "$CORE_SERVICE" enable
 "$CORE_SERVICE" restart
+
+# Verify backend actually answers; a dead core must fail loudly, not silently.
+core_ok=0
+for _try in 1 2 3 4 5; do
+    _body=""
+    if command -v uclient-fetch >/dev/null 2>&1; then
+        _body="$(env -u http_proxy -u https_proxy -u HTTP_PROXY -u HTTPS_PROXY -u all_proxy -u ALL_PROXY uclient-fetch -q -T 2 -O - "http://${CORE_LISTEN}/databus" 2>/dev/null || true)"
+    fi
+    if [ -z "$_body" ] && command -v wget >/dev/null 2>&1; then
+        _body="$(wget -Y off -q -T 2 -O - "http://${CORE_LISTEN}/databus" 2>/dev/null || true)"
+    fi
+    if [ -z "$_body" ] && command -v curl >/dev/null 2>&1; then
+        _body="$(curl -s --noproxy '*' -m 2 "http://${CORE_LISTEN}/databus" 2>/dev/null || true)"
+    fi
+    case "$_body" in
+        *'"code":0'*|*'"code": 0'*) core_ok=1; break ;;
+    esac
+    sleep 1
+done
+if [ "$core_ok" != "1" ]; then
+    echo "Error: dashboard-core installed but not answering on ${CORE_LISTEN}." >&2
+    echo "Check: $CORE_SERVICE status; logread | grep dashboard-core" >&2
+    exit 1
+fi
+echo "dashboard-core verified answering on ${CORE_LISTEN}."
 
 if command -v /etc/init.d/rpcd >/dev/null 2>&1 || [ -x /etc/init.d/rpcd ]; then
     /etc/init.d/rpcd reload 2>/dev/null || true

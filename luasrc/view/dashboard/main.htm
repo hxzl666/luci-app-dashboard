@@ -1,7 +1,38 @@
 <%+header%>
 <%
-    local _dash_token = csrf_token or token or (luci and luci.dispatcher and luci.dispatcher.context and luci.dispatcher.context.authtoken) or ""
-    local _dash_ver = asset_version or "0.3.0"
+    local _dash_token = csrf_token or token or ""
+    if _dash_token == "" then
+        local ok_disp, disp = pcall(require, "luci.dispatcher")
+        if ok_disp and type(disp) == "table" and type(disp.context) == "table"
+            and type(disp.context.authtoken) == "string" then
+            _dash_token = disp.context.authtoken
+        end
+    end
+    if _dash_token == "" then
+        -- menu.d template rendering bypasses the Lua controller, so no
+        -- csrf_token is passed in; resolve it from the LuCI session.
+        local ok_http, http = pcall(require, "luci.http")
+        local ok_util, util = pcall(require, "luci.util")
+        if ok_http and ok_util then
+            local https = tostring(http.getenv("HTTPS") or ""):lower()
+            local keys = (https == "on" or https == "1")
+                and { "sysauth_https", "sysauth_http", "sysauth" }
+                or { "sysauth_http", "sysauth_https", "sysauth" }
+            for _, key in ipairs(keys) do
+                local sid = http.getcookie(key)
+                if sid then sid = sid:gsub("^%s+", ""):gsub("%s+$", "") end
+                if sid and sid:match("^[%w_%-]+$") then
+                    local ok, resp = pcall(util.ubus, "session", "get", { ubus_rpc_session = sid })
+                    if ok and type(resp) == "table" and type(resp.values) == "table"
+                        and type(resp.values.token) == "string" and #resp.values.token >= 16 then
+                        _dash_token = resp.values.token
+                        break
+                    end
+                end
+            end
+        end
+    end
+    local _dash_ver = asset_version or "0.3.1"
 %>
 <link rel="stylesheet" href="/luci-static/dashboard/dashboard.css?v=<%=pcdata(_dash_ver)%>">
 

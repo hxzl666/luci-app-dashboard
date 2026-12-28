@@ -429,12 +429,12 @@ test('slimmed lucide.min.js covers every data-lucide icon used in template and J
     }
 });
 
-test('version 0.3.0 is consistent across Makefile, install.sh, package.json, controller and CI SHA256SUMS', () => {
+test('version 0.3.1 is consistent across Makefile, install.sh, package.json, controller and CI SHA256SUMS', () => {
     const rootMk = fs.readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
     const mkMatch = rootMk.match(/^PKG_VERSION:=(\S+)/m);
     assert.ok(mkMatch, 'Makefile must define PKG_VERSION');
     const pkgVer = mkMatch[1];
-    assert.equal(pkgVer, '0.3.0');
+    assert.equal(pkgVer, '0.3.1');
 
     const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkgJson.version, pkgVer);

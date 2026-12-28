@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-dashboard
-PKG_VERSION:=0.3.0
+PKG_VERSION:=0.3.1
 PKG_RELEASE:=1
 PKG_MAINTAINER:=dashboard-community
 
@@ -20,7 +20,7 @@ LUCI_DESCRIPTION:=A lightweight dashboard for OpenWrt system, network, device an
 #   iwinfo for WiFi assoclist signal strength
 #   luci-app-oaf / kmod-oaf for L7 DPI app recognition
 # Note: rpcd-mod-ucode is not required because no ucode rpcd plugin is shipped.
-LUCI_DEPENDS:=+luci-compat +dashboard-core
+LUCI_DEPENDS:=+luci-compat +luci-lua-runtime +dashboard-core
 LUCI_PKGARCH:=all
 
 LUCI_MINIFY_CSS:=0
@@ -65,6 +65,15 @@ if [ -d "$${ROOT}$${DEFAULT_DIR}/app_icons" ]; then
 			cp -p "$$src_icon" "$$dst_icon" 2>/dev/null || true
 		fi
 	done
+fi
+
+if [ -z "$${IPKG_INSTROOT}" ]; then
+	if [ -x /etc/init.d/dashboard-core ]; then
+		/etc/init.d/dashboard-core enable 2>/dev/null || true
+		/etc/init.d/dashboard-core restart 2>/dev/null || true
+	fi
+	/etc/init.d/rpcd reload 2>/dev/null || true
+	rm -f /tmp/luci-indexcache /tmp/luci-indexcache.* 2>/dev/null || true
 fi
 
 exit 0
