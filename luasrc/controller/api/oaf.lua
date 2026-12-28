@@ -171,17 +171,17 @@ local function run_fixed_command_list(cmd_list, timeout_sec)
 end
 
 local function try_acquire_lock(lock_path)
-    local fd = nixio.open(lock_path, "wronly", 384) -- 0600
-    if not fd then
-        fd = nixio.open(lock_path, nixio.open_flags("creat", "wronly"), 384)
-    end
-    if not fd then
+    local ok_open, fd = pcall(function()
+        return nixio.open(lock_path, nixio.open_flags("creat", "wronly"), 384)
+    end)
+    if not ok_open or not fd then
         return nil
     end
-    if fd:lock("tlock") then
+    local ok_lock, locked = pcall(function() return fd:lock("tlock") end)
+    if ok_lock and locked then
         return fd
     end
-    fd:close()
+    pcall(function() fd:close() end)
     return nil
 end
 
@@ -1433,7 +1433,7 @@ M.action_upload = function()
     if expected ~= "" and #candidate == #expected and #expected >= 16 then
         local diff = 0
         for i = 1, #expected do
-            diff = nixio.bit.bor(diff, nixio.bit.bxor(candidate:byte(i), expected:byte(i)))
+            diff = diff + ((candidate:byte(i) ~= expected:byte(i)) and 1 or 0)
         end
         csrf_ok = (diff == 0)
     end

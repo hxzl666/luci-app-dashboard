@@ -5,15 +5,63 @@
 local nixio = require "nixio"
 local fs = require "nixio.fs"
 local bit = nixio.bit
+if type(bit) ~= "table" or type(bit.bxor) ~= "function" then
+    local ok_bit, bit_mod = pcall(require, "bit")
+    if ok_bit and type(bit_mod) == "table" and type(bit_mod.bxor) == "function" then
+        bit = bit_mod
+    else
+        -- Pure-Lua fallback (only bor/bxor/band on small ints are used)
+        bit = {
+            bxor = function(a, b)
+                local r, m = 0, 1
+                while a > 0 or b > 0 do
+                    if (a % 2) ~= (b % 2) then r = r + m end
+                    a = math.floor(a / 2); b = math.floor(b / 2); m = m * 2
+                end
+                return r
+            end,
+            bor = function(a, b)
+                local r, m = 0, 1
+                while a > 0 or b > 0 do
+                    if (a % 2) == 1 or (b % 2) == 1 then r = r + m end
+                    a = math.floor(a / 2); b = math.floor(b / 2); m = m * 2
+                end
+                return r
+            end,
+            band = function(a, b)
+                local r, m = 0, 1
+                while a > 0 and b > 0 do
+                    if (a % 2) == 1 and (b % 2) == 1 then r = r + m end
+                    a = math.floor(a / 2); b = math.floor(b / 2); m = m * 2
+                end
+                return r
+            end,
+        }
+    end
+end
 local http = require "luci.http"
 local util = require "luci.util"
-local jsonc = require "luci.jsonc"
-local uci_mod = require "luci.model.uci"
-local _ = require "luci.i18n".translate
+local ok_jsonc, jsonc = pcall(require, "luci.jsonc")
+if not ok_jsonc or type(jsonc) ~= "table" then
+    local ok_cjson, cjson = pcall(require, "cjson")
+    if ok_cjson and type(cjson) == "table" then
+        jsonc = { parse = cjson.decode, stringify = cjson.encode }
+    else
+        error("luci.jsonc unavailable")
+    end
+end
+-- Optional modules: a missing luci.model.uci / luci.i18n on newer LuCI must
+-- not kill the whole controller (page renders via menu.d, API would 500).
+local ok_uci, uci_mod = pcall(require, "luci.model.uci")
+if not ok_uci or type(uci_mod) ~= "table" then
+    uci_mod = { cursor = function() return nil end }
+end
+local ok_i18n, i18n = pcall(require, "luci.i18n")
+local _ = (ok_i18n and type(i18n) == "table" and i18n.translate) or function(x) return x end
 
 local M = {}
 
-local DASHBOARD_VERSION = "0.3.1"
+local DASHBOARD_VERSION = "0.3.2"
 local DASHBOARD_CORE_HOST = "127.0.0.1"
 local DASHBOARD_CORE_PORT = 19090
 local DATABUS_CACHE_FILE = "/tmp/luci-dashboard-databus.json"
@@ -21,7 +69,8 @@ local DATABUS_LOCK_FILE = "/tmp/luci-dashboard-databus.lock"
 local DATABUS_CACHE_TTL = 1
 local DATABUS_STALE_MAX = 10
 
-local HAS_TIMEOUT_BIN = fs.access("/usr/bin/timeout") and true or false
+local ok_timeout_bin, HAS_TIMEOUT_BIN = pcall(fs.access, "/usr/bin/timeout")
+HAS_TIMEOUT_BIN = (ok_timeout_bin and HAS_TIMEOUT_BIN) and true or false
 
 -- 固定外部命令白名单：严禁拼接任何用户输入或动态参数
 local FIXED_COMMANDS = {
@@ -109,17 +158,18 @@ local function clean_label(value, max_len)
 end
 
 local function try_acquire_lock(lock_path)
-    local fd = nixio.open(lock_path, "wronly", 384) -- 0600
-    if not fd then
-        fd = nixio.open(lock_path, nixio.open_flags("creat", "wronly"), 384)
-    end
-    if not fd then
+    -- nixio.open flags must be open_flags() numbers; a raw "wronly" string is
+    -- parsed as fopen-style flags and may throw on some builds. Never let a
+    -- lock failure take down the whole databus: degrade to no-lock instead.
+    local ok, fd = pcall(function() return nixio.open(lock_path, nixio.open_flags("creat", "wronly"), 384) end)
+    if not ok or not fd then
         return nil
     end
-    if fd:lock("tlock") then
+    local ok_lock, locked = pcall(function() return fd:lock("tlock") end)
+    if ok_lock and locked then
         return fd
     end
-    fd:close()
+    pcall(function() fd:close() end)
     return nil
 end
 
@@ -131,7 +181,8 @@ local function release_lock(fd)
 end
 
 local function read_cache_file(cache_path, max_age)
-    local st = fs.stat(cache_path)
+    local ok_stat, st = pcall(fs.stat, cache_path)
+    if not ok_stat then return nil end
     if not st or not st.mtime then
         return nil
     end
@@ -139,7 +190,8 @@ local function read_cache_file(cache_path, max_age)
     if age < 0 or age > max_age then
         return nil
     end
-    local raw = fs.readfile(cache_path)
+    local ok_read, raw = pcall(fs.readfile, cache_path)
+    if not ok_read then return nil end
     if not raw or raw == "" then
         return nil
     end
@@ -151,10 +203,11 @@ local function write_cache_file(cache_path, content)
         return
     end
     local tmp = cache_path .. ".tmp." .. tostring(nixio.getpid())
-    if fs.writefile(tmp, content) then
-        fs.rename(tmp, cache_path)
+    local ok_write, wrote = pcall(fs.writefile, tmp, content)
+    if ok_write and wrote then
+        pcall(fs.rename, tmp, cache_path)
     else
-        fs.unlink(tmp)
+        pcall(fs.unlink, tmp)
     end
 end
 
@@ -190,10 +243,11 @@ local function run_fixed_command(key, ttl_sec, timeout_sec)
     end
 
     local out = ""
-    local pipe = io.popen(full_cmd, "r")
-    if pipe then
-        out = pipe:read(524288) or ""
-        pipe:close()
+    local ok_pipe, pipe = pcall(io.popen, full_cmd, "r")
+    if ok_pipe and pipe then
+        local ok_read, data = pcall(function() return pipe:read(524288) end)
+        out = (ok_read and data) or ""
+        pcall(function() pipe:close() end)
     end
     out = out:gsub("%s+$", "")
 
@@ -321,7 +375,11 @@ local function write_json(payload, status_code, status_text)
     http.header("Cache-Control", "no-store")
     http.header("X-Content-Type-Options", "nosniff")
     http.prepare_content("application/json")
-    http.write(jsonc.stringify(payload or {}))
+    local ok_enc, encoded = pcall(jsonc.stringify, payload or {})
+    if not ok_enc or type(encoded) ~= "string" then
+        encoded = '{"code":' .. tostring(status_code or 500) .. ',"degraded":true,"error":"json encode failed"}'
+    end
+    http.write(encoded)
 end
 
 local function dashboard_core_error()
@@ -336,8 +394,8 @@ local function fetch_databus_via_socket()
     if not nixio or type(nixio.socket) ~= "function" then
         return nil
     end
-    local sock = nixio.socket("inet", "stream")
-    if not sock then
+    local ok_sock, sock = pcall(nixio.socket, "inet", "stream")
+    if not ok_sock or not sock then
         return nil
     end
 
@@ -346,30 +404,31 @@ local function fetch_databus_via_socket()
         sock:setopt("socket", "sndtimeo", 2)
     end)
 
-    local ok_conn = sock:connect(DASHBOARD_CORE_HOST, DASHBOARD_CORE_PORT)
-    if not ok_conn then
-        sock:close()
+    local ok_call, ok_conn = pcall(function() return sock:connect(DASHBOARD_CORE_HOST, DASHBOARD_CORE_PORT) end)
+    if not ok_call or not ok_conn then
+        pcall(function() sock:close() end)
         return nil
     end
 
     local req = "GET /databus HTTP/1.0\r\nHost: 127.0.0.1:19090\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
-    local sent = sock:send(req)
-    if not sent then
-        sock:close()
+    local ok_send, sent = pcall(function() return sock:send(req) end)
+    if not ok_send or not sent then
+        pcall(function() sock:close() end)
         return nil
     end
 
     local chunks = {}
     local total = 0
     while total < 1048576 do
-        local chunk = sock:recv(16384)
+        local ok_recv, chunk = pcall(function() return sock:recv(16384) end)
+        if not ok_recv then break end
         if not chunk or #chunk == 0 then
             break
         end
         chunks[#chunks + 1] = chunk
         total = total + #chunk
     end
-    sock:close()
+    pcall(function() sock:close() end)
 
     local resp = table.concat(chunks)
     local status_code = tonumber(resp:match("^HTTP/%d+%.%d+%s+(%d+)"))
@@ -383,7 +442,8 @@ end
 local function fetch_dashboard_core_databus()
     local cached_raw = read_cache_file(DATABUS_CACHE_FILE, DATABUS_CACHE_TTL)
     if cached_raw then
-        local decoded = jsonc.parse(cached_raw)
+        local ok_dec, decoded = pcall(jsonc.parse, cached_raw)
+        if not ok_dec then decoded = nil end
         if type(decoded) == "table" then
             return decoded
         end
@@ -393,7 +453,8 @@ local function fetch_dashboard_core_databus()
     if not lock_fd then
         local stale_raw = read_cache_file(DATABUS_CACHE_FILE, DATABUS_STALE_MAX)
         if stale_raw then
-            local decoded = jsonc.parse(stale_raw)
+            local ok_dec2, decoded = pcall(jsonc.parse, stale_raw)
+            if not ok_dec2 then decoded = nil end
             if type(decoded) == "table" then
                 return decoded
             end
@@ -402,12 +463,17 @@ local function fetch_dashboard_core_databus()
 
     local raw = fetch_databus_via_socket()
     if not raw or raw == "" then
-        if fs.access("/bin/uclient-fetch") then
+        local ok_acc, has_uclient = pcall(fs.access, "/bin/uclient-fetch")
+        if ok_acc and has_uclient then
             raw = run_fixed_command("databus_uclient", 0, 2)
         end
     end
 
-    local decoded = raw and raw ~= "" and jsonc.parse(raw) or nil
+    local decoded = nil
+    if raw and raw ~= "" then
+        local ok_dec3, parsed = pcall(jsonc.parse, raw)
+        if ok_dec3 then decoded = parsed end
+    end
     if type(decoded) == "table" then
         if decoded.code == nil then
             decoded.code = 0
@@ -428,12 +494,17 @@ end
 local function probe_temperature()
     local candidates = {}
     if type(fs.glob) == "function" then
-        for path in (fs.glob("/sys/class/thermal/thermal_zone*/temp") or function() return nil end) do
-            candidates[#candidates + 1] = path
+        local function collect_glob(pattern)
+            local ok_glob, iter = pcall(fs.glob, pattern)
+            if not ok_glob or type(iter) ~= "function" then return end
+            while true do
+                local ok_next, path = pcall(iter)
+                if not ok_next or not path then break end
+                candidates[#candidates + 1] = path
+            end
         end
-        for path in (fs.glob("/sys/class/hwmon/hwmon*/temp*_input") or function() return nil end) do
-            candidates[#candidates + 1] = path
-        end
+        collect_glob("/sys/class/thermal/thermal_zone*/temp")
+        collect_glob("/sys/class/hwmon/hwmon*/temp*_input")
     else
         for i = 0, 9 do
             candidates[#candidates + 1] = "/sys/class/thermal/thermal_zone" .. i .. "/temp"
@@ -517,7 +588,8 @@ local function read_dashboard_config()
         }
     end
 
-    local raw_hidden = cur:get("dashboard", "main", "hidden_card")
+    local ok_get, raw_hidden = pcall(function() return cur:get("dashboard", "main", "hidden_card") end)
+    if not ok_get then raw_hidden = nil end
     if type(raw_hidden) == "string" then
         raw_hidden = { raw_hidden }
     end
@@ -531,12 +603,14 @@ local function read_dashboard_config()
         end
     end
 
-    cur:foreach("dashboard", "device", function(sec)
-        local mac = normalize_mac(sec.mac)
-        local alias = clean_label(sec.alias, 64)
-        if mac and alias ~= "" then
-            aliases[mac] = alias
-        end
+    pcall(function()
+        cur:foreach("dashboard", "device", function(sec)
+            local mac = normalize_mac(sec.mac)
+            local alias = clean_label(sec.alias, 64)
+            if mac and alias ~= "" then
+                aliases[mac] = alias
+            end
+        end)
     end)
 
     return {
@@ -892,7 +966,8 @@ local function parse_nlbw_json(raw)
     if not raw or raw == "" then
         return nil
     end
-    local parsed = jsonc.parse(raw)
+    local ok_parse, parsed = pcall(jsonc.parse, raw)
+    if not ok_parse then return nil end
     if type(parsed) ~= "table" or type(parsed.columns) ~= "table" or type(parsed.data) ~= "table" then
         return nil
     end
@@ -944,7 +1019,8 @@ local function parse_nft_acct_json(raw)
     if not raw or raw == "" then
         return nil
     end
-    local parsed = jsonc.parse(raw)
+    local ok_parse, parsed = pcall(jsonc.parse, raw)
+    if not ok_parse then return nil end
     if type(parsed) ~= "table" or type(parsed.nftables) ~= "table" then
         return nil
     end
@@ -1196,17 +1272,25 @@ local function build_fallback_databus()
 end
 
 local function enrich_databus(data)
-    ensure_temperature_info(data.system_status)
+    if type(data) ~= "table" then data = {} end
+    pcall(ensure_temperature_info, data.system_status)
 
-    local cfg = read_dashboard_config()
+    local ok_cfg, cfg = pcall(read_dashboard_config)
+    if not ok_cfg or type(cfg) ~= "table" then
+        cfg = { hidden_cards = {}, aliases = {} }
+    end
     data.config = cfg
     data.card_ids = CARD_ID_ORDER
 
     -- 设备三源合并：DHCP + ARP + WiFi assoclist
+    local function safe_collect(fn)
+        local ok_c, res = pcall(fn)
+        return (ok_c and type(res) == "table") and res or {}
+    end
     local sources = {
-        dhcp = collect_dhcp_leases(),
-        arp = collect_arp_entries(),
-        wifi = collect_wifi_assoclist(),
+        dhcp = safe_collect(collect_dhcp_leases),
+        arp = safe_collect(collect_arp_entries),
+        wifi = safe_collect(collect_wifi_assoclist),
     }
     -- 如果宿主既无 /proc/net/arp 也无 /tmp/dhcp.leases（如容器测试桩），补充 dashboard-core 返回的设备
     if #sources.dhcp == 0 and #sources.arp == 0 and #sources.wifi == 0 and
@@ -1243,7 +1327,10 @@ local function enrich_databus(data)
     }
 
     -- 单设备速率计数器（nlbwmon 优先 / nft dashboard_acct 兜底）
-    data.device_traffic = collect_device_traffic_counters()
+    local ok_dt, device_traffic = pcall(collect_device_traffic_counters)
+    data.device_traffic = (ok_dt and type(device_traffic) == "table") and device_traffic or {
+        available = false, source = "none", reason = "unavailable", counters = {},
+    }
 
     -- OAF 状态与明确降级提示
     local oaf_status = build_oaf_status_data()
@@ -1337,11 +1424,43 @@ local function enrich_databus(data)
 end
 
 local function get_enriched_databus()
-    local data = fetch_dashboard_core_databus()
-    if not data then
-        data = build_fallback_databus()
+    -- Any failure in core fetch / fallback / enrich must degrade, never 500:
+    -- v0.3.1 shipped an unguarded path where one throw killed the whole page.
+    local ok_fetch, data = pcall(fetch_dashboard_core_databus)
+    if not ok_fetch or type(data) ~= "table" then
+        local ok_fb, fallback = pcall(build_fallback_databus)
+        data = (ok_fb and type(fallback) == "table") and fallback or {
+            code = 0, timestamp = os.time(), degraded = true,
+            degraded_reason = "dashboard-core unavailable, minimal fallback",
+            status = {}, network_status = {}, system_status = {},
+            interface_traffic = {}, domains = { top = {}, recent = {}, realtime = {} },
+            realtime_urls = { total = 0, list = {} },
+            online_apps = { total = 0, list = {} },
+            devices = { total = 0, active = 0, list = {} },
+        }
+        if not ok_fetch then
+            data.degraded = true
+            data.degraded_reason = "core fetch error, Lua fallback databus"
+        end
     end
-    return enrich_databus(data), nil
+    local ok_enrich, enriched = pcall(enrich_databus, data)
+    if ok_enrich and type(enriched) == "table" then
+        return enriched, nil
+    end
+    data.degraded = true
+    data.degraded_reason = "enrich failed, raw databus returned"
+    if type(data.config) ~= "table" then
+        data.config = { hidden_cards = {}, aliases = {} }
+    end
+    data.card_ids = CARD_ID_ORDER
+    for _, key in ipairs({ "status", "network_status", "system_status", "interface_traffic" }) do
+        if type(data[key]) ~= "table" then data[key] = {} end
+    end
+    if type(data.devices) ~= "table" then data.devices = { total = 0, active = 0, list = {} } end
+    if type(data.online_apps) ~= "table" then data.online_apps = { total = 0, list = {} } end
+    if type(data.domains) ~= "table" then data.domains = { top = {}, recent = {}, realtime = {} } end
+    if type(data.realtime_urls) ~= "table" then data.realtime_urls = { total = 0, list = {} } end
+    return data, nil
 end
 
 local function api_databus()
@@ -1430,9 +1549,10 @@ end
 local function api_config()
     local method = http.getenv("REQUEST_METHOD") or "GET"
     if method == "GET" then
+        local ok_rc, cfg_now = pcall(read_dashboard_config)
         return write_json({
             code = 0,
-            config = read_dashboard_config(),
+            config = (ok_rc and type(cfg_now) == "table") and cfg_now or { hidden_cards = {}, aliases = {} },
             card_ids = CARD_ID_ORDER,
         })
     elseif method == "POST" then
@@ -1440,7 +1560,8 @@ local function api_config()
         if #body > 32768 then
             return write_json({ code = 413, error = "Payload too large" }, 413, "Payload Too Large")
         end
-        local parsed = jsonc.parse(body)
+        local ok_body, parsed = pcall(jsonc.parse, body)
+        if not ok_body then parsed = nil end
         if type(parsed) ~= "table" then
             return write_json({ code = 400, error = "Invalid JSON body" }, 400, "Bad Request")
         end
@@ -1493,7 +1614,8 @@ M.dashboard_dispatch = function()
     local endpoint = effective_path:match("/dashboard/api/([^/?#]+)")
         or uri:match("/dashboard/api/([^/?#]+)")
 
-    local sid, session_values = check_session()
+    local ok_sess, sid, session_values = pcall(check_session)
+    if not ok_sess then sid, session_values = nil, nil end
 
     if is_api_path then
         if not sid or not session_values then
@@ -1513,7 +1635,8 @@ M.dashboard_dispatch = function()
             return write_json({ error = "Method Not Allowed", code = 405 }, 405, "Method Not Allowed")
         end
 
-        local csrf_ok, csrf_err = verify_csrf_and_origin(session_values, is_write)
+        local ok_csrf, csrf_ok, csrf_err = pcall(verify_csrf_and_origin, session_values, is_write)
+        if not ok_csrf then csrf_ok, csrf_err = false, "csrf check failed" end
         if not csrf_ok then
             return write_json({ error = "Forbidden: " .. tostring(csrf_err), code = -1002 }, 403, "Forbidden")
         end

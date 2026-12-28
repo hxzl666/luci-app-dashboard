@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=dashboard-core
 DASHBOARD_ROOT_MK:=$(wildcard $(CURDIR)/../Makefile)
-PKG_VERSION:=$(if $(DASHBOARD_ROOT_MK),$(strip $(shell sed -n 's/^PKG_VERSION:=//p' $(DASHBOARD_ROOT_MK))),0.3.1)
+PKG_VERSION:=$(if $(DASHBOARD_ROOT_MK),$(strip $(shell sed -n 's/^PKG_VERSION:=//p' $(DASHBOARD_ROOT_MK))),0.3.2)
 PKG_RELEASE:=1
 
 include $(INCLUDE_DIR)/package.mk

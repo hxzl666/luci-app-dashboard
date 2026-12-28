@@ -5,7 +5,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || pwd)"
 if [ -f "${SCRIPT_DIR}/Makefile" ]; then
     PKG_VERSION_DEFAULT="$(sed -n 's/^PKG_VERSION:=//p' "${SCRIPT_DIR}/Makefile" | head -n 1 | tr -d '[:space:]')"
 fi
-PKG_VERSION_DEFAULT="${PKG_VERSION_DEFAULT:-0.3.1}"
+PKG_VERSION_DEFAULT="${PKG_VERSION_DEFAULT:-0.3.2}"
 REPO="${REPO:-hxzl666/luci-app-dashboard}"
 VERSION="${VERSION:-latest}"
 INSTALL_DIR="${INSTALL_DIR:-}"

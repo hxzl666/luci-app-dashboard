@@ -429,12 +429,12 @@ test('slimmed lucide.min.js covers every data-lucide icon used in template and J
     }
 });
 
-test('version 0.3.1 is consistent across Makefile, install.sh, package.json, controller and CI SHA256SUMS', () => {
+test('version 0.3.2 is consistent across Makefile, install.sh, package.json, controller and CI SHA256SUMS', () => {
     const rootMk = fs.readFileSync(path.join(REPO_ROOT, 'Makefile'), 'utf8');
     const mkMatch = rootMk.match(/^PKG_VERSION:=(\S+)/m);
     assert.ok(mkMatch, 'Makefile must define PKG_VERSION');
     const pkgVer = mkMatch[1];
-    assert.equal(pkgVer, '0.3.1');
+    assert.equal(pkgVer, '0.3.2');
 
     const pkgJson = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     assert.equal(pkgJson.version, pkgVer);
@@ -732,4 +732,22 @@ test('P5-2 & defense-in-depth: po/zh_Hans rationale documented and dashboard.lua
     assert.ok(luaCtrl.includes('if not referer_host or host == "" or referer_host ~= host then'));
     assert.ok(!luaCtrl.includes('host ~= "" and origin_host ~= host'));
     assert.ok(!luaCtrl.includes('host ~= "" and referer_host ~= host'));
+});
+
+test('v0.3.2 databus never 500s: lock flags, pcall degradation guards', () => {
+    const lua = fs.readFileSync(path.join(REPO_ROOT, 'luasrc/controller/dashboard.lua'), 'utf8');
+    const oaf = fs.readFileSync(path.join(REPO_ROOT, 'luasrc/controller/api/oaf.lua'), 'utf8');
+    // raw fopen-style flag string must not be passed to nixio.open
+    assert.ok(!/nixio\.open\(\s*lock_path,\s*"wronly"/.test(lua));
+    assert.ok(!/nixio\.open\(\s*lock_path,\s*"wronly"/.test(oaf));
+    assert.ok(/pcall\(nixio\.open, lock_path, nixio\.open_flags\("creat", "wronly"\)/.test(lua) || lua.includes('nixio.open_flags("creat", "wronly")'));
+    // fetch / fallback / enrich each guarded so one throw degrades instead of 500
+    assert.ok(lua.includes('pcall(fetch_dashboard_core_databus)'));
+    assert.ok(lua.includes('pcall(build_fallback_databus)'));
+    assert.ok(lua.includes('pcall(enrich_databus, data)'));
+    assert.ok(lua.includes('pcall(jsonc.stringify'));
+    assert.ok(lua.includes('pcall(check_session)'));
+    // optional modules must not kill controller load
+    assert.ok(lua.includes('pcall(require, "luci.model.uci")'));
+    assert.ok(lua.includes('pcall(require, "luci.i18n")'));
 });
